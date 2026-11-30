@@ -1,0 +1,16 @@
+// Pressure: high allocation churn of short-lived instances.
+class Pair {
+  init(a, b) {
+    this.a = a;
+    this.b = b;
+  }
+}
+
+var sum = 0;
+var i = 0;
+while (i < 25000) {
+  var p = Pair(i, i + 1);
+  sum = sum + (p.b - p.a);
+  i = i + 1;
+}
+print sum; // expect: 25000

@@ -1,0 +1,47 @@
+// Pressure: mutable pointer graph (in-place linked list reversals & write barriers).
+class Node {
+  init(val, next) {
+    this.val = val;
+    this.next = next;
+  }
+}
+
+fun build(n) {
+  var head = nil;
+  var i = 1;
+  while (i <= n) {
+    head = Node(i, head);
+    i = i + 1;
+  }
+  return head;
+}
+
+fun reverse(head) {
+  var prev = nil;
+  var cur = head;
+  while (cur != nil) {
+    var next = cur.next;
+    cur.next = prev;
+    prev = cur;
+    cur = next;
+  }
+  return prev;
+}
+
+fun sumList(head) {
+  var sum = 0;
+  var cur = head;
+  while (cur != nil) {
+    sum = sum + cur.val;
+    cur = cur.next;
+  }
+  return sum;
+}
+
+var list = build(1000);
+var r = 0;
+while (r < 50) {
+  list = reverse(list);
+  r = r + 1;
+}
+print sumList(list); // expect: 500500

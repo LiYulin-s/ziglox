@@ -1,0 +1,32 @@
+// Pressure: binary tree graph allocation, live working set, and GC tracing/cascading.
+class Tree {
+  init(item, depth) {
+    this.item = item;
+    this.depth = depth;
+    if (depth > 0) {
+      var item2 = item + item;
+      depth = depth - 1;
+      this.left = Tree(item2 - 1, depth);
+      this.right = Tree(item2, depth);
+    } else {
+      this.left = nil;
+      this.right = nil;
+    }
+  }
+
+  check() {
+    if (this.left == nil) return this.item;
+    return this.item + this.left.check() - this.right.check();
+  }
+}
+
+var longLived = Tree(0, 11);
+var sum = 0;
+var i = 0;
+while (i < 6) {
+  var t = Tree(0, 11);
+  sum = sum + t.check();
+  i = i + 1;
+}
+print sum; // expect: -6
+print longLived.check(); // expect: -1

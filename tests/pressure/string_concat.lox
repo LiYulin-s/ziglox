@@ -1,0 +1,19 @@
+// Pressure: string concatenation, StringPool interning hits, and unique string eviction.
+var hits = 0;
+var i = 0;
+while (i < 10000) {
+  var a = "prefix_" + "mid";
+  var b = a + "_suffix";
+  if (b == "prefix_mid_suffix") hits = hits + 1;
+  i = i + 1;
+}
+
+var s = "";
+var j = 0;
+while (j < 400) {
+  s = s + "a";
+  j = j + 1;
+}
+
+print hits; // expect: 10000
+print s == s; // expect: true

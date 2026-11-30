@@ -1,0 +1,6 @@
+// Pressure: recursive call/return frame push/pop overhead.
+fun fib(n) {
+  if (n < 2) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+print fib(28); // expect: 317811

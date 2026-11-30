@@ -1,0 +1,30 @@
+// Pressure: polymorphic OOP method dispatch, super sends, and field reads.
+class Animal {
+  init(w) { this.w = w; }
+  score() { return this.w; }
+}
+class Dog < Animal {
+  score() { return super.score() + 1; }
+}
+class Cat < Animal {
+  score() { return super.score() + 2; }
+}
+class Bird < Animal {
+  score() { return super.score() + 3; }
+}
+class Fish < Animal {
+  score() { return super.score() + 4; }
+}
+
+var d = Dog(1);
+var c = Cat(2);
+var b = Bird(3);
+var f = Fish(4);
+
+var sum = 0;
+var i = 0;
+while (i < 20000) {
+  sum = sum + d.score() + c.score() + b.score() + f.score();
+  i = i + 1;
+}
+print sum; // expect: 400000

@@ -1,0 +1,18 @@
+// Pressure: closure creation, upvalue capture, closing, and mutation.
+fun makeAdder(base) {
+  var acc = base;
+  fun add(x) {
+    acc = acc + x;
+    return acc;
+  }
+  return add;
+}
+
+var total = 0;
+var i = 0;
+while (i < 5000) {
+  var f = makeAdder(i);
+  total = total + f(1) + f(2);
+  i = i + 1;
+}
+print total; // expect: 25015000
