@@ -2,35 +2,59 @@
 //!
 //! Implements the grammar from Crafting Interpreters, Appendix I:
 //! https://craftinginterpreters.com/appendix-i.html
+//! Interns all identifiers, member selectors, and `:symbol` literals into `Symbols`.
 
 const std = @import("std");
 
 const Parser = @This();
+const Symbols = @import("../Symbols.zig");
 const ast = @import("ast.zig");
 const Diagnostic = @import("Diagnostic.zig");
 const Token = @import("token.zig").Token;
-const Tokenizer = @import("Tokenizer.zig");
 
 const Allocator = std.mem.Allocator;
+const Symbol = Symbols.Symbol;
 
 allocator: Allocator,
+symbols: *Symbols,
+/// Allocator owning dynamic symbol spellings inside `symbols` (defaults to `allocator`).
+symbols_gpa: Allocator,
 /// Must be non-empty and end with an `.eof` token.
 tokens: []const Token,
 current: usize = 0,
+/// When true, allows a final expression statement at EOF without a trailing `;`.
+allow_trailing_expr: bool = false,
+/// When true, allows class-body shorthand `name(params) { ... }` at top level (`class_eval`).
+allow_method_shorthand: bool = false,
 /// Set when `parse` returns `error.ParseError`.
 diagnostic: ?Diagnostic = null,
 
 /// `ParseError` reports the first syntax error; `OutOfMemory` is forwarded
-/// from the AST allocator.
+/// from the AST or symbol allocator.
 pub const Error = Allocator.Error || error{ParseError};
 
-pub fn init(allocator: Allocator, tokens: []const Token) Parser {
+pub fn init(allocator: Allocator, tokens: []const Token, symbols: *Symbols) Parser {
+    return initWithSymbolAllocator(allocator, allocator, tokens, symbols);
+}
+
+pub fn initWithSymbolAllocator(
+    allocator: Allocator,
+    symbols_gpa: Allocator,
+    tokens: []const Token,
+    symbols: *Symbols,
+) Parser {
     std.debug.assert(tokens.len > 0);
     std.debug.assert(tokens[tokens.len - 1].tag == .eof);
     return .{
         .allocator = allocator,
+        .symbols = symbols,
+        .symbols_gpa = symbols_gpa,
         .tokens = tokens,
     };
+}
+
+inline fn internLexeme(self: *Parser, bytes: []const u8) Allocator.Error!Symbol {
+    return self.symbols.intern(self.symbols_gpa, bytes);
 }
 
 pub fn parse(self: *Parser) Error![]const ast.Stmt {
@@ -40,9 +64,41 @@ pub fn parse(self: *Parser) Error![]const ast.Stmt {
     errdefer statements.deinit(self.allocator);
 
     while (!self.isAtEnd()) {
-        try statements.append(self.allocator, try self.declaration());
+        try statements.append(self.allocator, try self.topLevelDeclaration());
     }
     return statements.toOwnedSlice(self.allocator);
+}
+
+fn topLevelDeclaration(self: *Parser) Error!ast.Stmt {
+    if (self.allow_method_shorthand and self.isMethodShorthand()) {
+        return .{ .function = try self.function(true) };
+    }
+    return self.declaration();
+}
+
+/// Non-mutating lookahead for `memberName(param1, param2, ...) {` at top level of `class_eval`.
+fn isMethodShorthand(self: *const Parser) bool {
+    var i = self.current;
+    if (i >= self.tokens.len) return false;
+    const first = self.tokens[i].tag;
+    if (first != .identifier and first != .print) return false;
+    i += 1;
+    if (i >= self.tokens.len or self.tokens[i].tag != .lparen) return false;
+    i += 1;
+    if (i < self.tokens.len and self.tokens[i].tag != .rparen) {
+        while (true) {
+            if (i >= self.tokens.len or self.tokens[i].tag != .identifier) return false;
+            i += 1;
+            if (i < self.tokens.len and self.tokens[i].tag == .comma) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if (i >= self.tokens.len or self.tokens[i].tag != .rparen) return false;
+    i += 1;
+    return i < self.tokens.len and self.tokens[i].tag == .lbrace;
 }
 
 fn declaration(self: *Parser) Error!ast.Stmt {
@@ -53,12 +109,13 @@ fn declaration(self: *Parser) Error!ast.Stmt {
 }
 
 fn classDeclaration(self: *Parser) Error!ast.Stmt {
-    const name = try self.consume(.identifier, &.{.identifier});
+    const name_tok = try self.consume(.identifier, &.{.identifier});
+    const name = try self.internLexeme(name_tok.lexeme);
 
     var superclass: ?*const ast.Expr = null;
     if (self.match(&.{.less})) {
-        const superclass_name = try self.consume(.identifier, &.{.identifier});
-        superclass = try self.newExpr(.{ .variable = superclass_name.lexeme });
+        const superclass_tok = try self.consume(.identifier, &.{.identifier});
+        superclass = try self.newExpr(.{ .variable = try self.internLexeme(superclass_tok.lexeme) });
     }
 
     _ = try self.consume(.lbrace, &.{.lbrace});
@@ -66,52 +123,57 @@ fn classDeclaration(self: *Parser) Error!ast.Stmt {
     var methods: std.ArrayList(ast.Function) = .empty;
     errdefer methods.deinit(self.allocator);
     while (!self.check(.rbrace) and !self.isAtEnd()) {
-        try methods.append(self.allocator, try self.function());
+        try methods.append(self.allocator, try self.function(true));
     }
     _ = try self.consume(.rbrace, &.{.rbrace});
 
     return .{ .class = .{
-        .name = name.lexeme,
+        .name = name,
         .superclass = superclass,
         .methods = try methods.toOwnedSlice(self.allocator),
     } };
 }
 
 fn functionDeclaration(self: *Parser) Error!ast.Stmt {
-    return .{ .function = try self.function() };
+    return .{ .function = try self.function(self.allow_method_shorthand) };
 }
 
-fn function(self: *Parser) Error!ast.Function {
-    const name = try self.consume(.identifier, &.{.identifier});
+fn function(self: *Parser, allow_member_keyword: bool) Error!ast.Function {
+    const name_tok = if (allow_member_keyword)
+        try self.consumeMemberName()
+    else
+        try self.consume(.identifier, &.{.identifier});
+    const name = try self.internLexeme(name_tok.lexeme);
     _ = try self.consume(.lparen, &.{.lparen});
 
-    var parameters: std.ArrayList([]const u8) = .empty;
+    var parameters: std.ArrayList(Symbol) = .empty;
     errdefer parameters.deinit(self.allocator);
     if (!self.check(.rparen)) {
         while (true) {
             const parameter = try self.consume(.identifier, &.{.identifier});
-            try parameters.append(self.allocator, parameter.lexeme);
+            try parameters.append(self.allocator, try self.internLexeme(parameter.lexeme));
             if (!self.match(&.{.comma})) break;
         }
     }
     _ = try self.consume(.rparen, &.{.rparen});
 
     return .{
-        .name = name.lexeme,
+        .name = name,
         .parameters = try parameters.toOwnedSlice(self.allocator),
         .body = try self.block(),
     };
 }
 
 fn varDeclaration(self: *Parser) Error!ast.Stmt {
-    const name = try self.consume(.identifier, &.{.identifier});
+    const name_tok = try self.consume(.identifier, &.{.identifier});
+    const name = try self.internLexeme(name_tok.lexeme);
 
     var initializer: ?*const ast.Expr = null;
     if (self.match(&.{.equal})) initializer = try self.expression();
     _ = try self.consume(.semicolon, &.{.semicolon});
 
     return .{ .var_decl = .{
-        .name = name.lexeme,
+        .name = name,
         .initializer = initializer,
     } };
 }
@@ -194,7 +256,14 @@ fn ifStatement(self: *Parser) Error!ast.Stmt {
 fn printStatement(self: *Parser) Error!ast.Stmt {
     const value = try self.expression();
     _ = try self.consume(.semicolon, &.{.semicolon});
-    return .{ .print = value };
+    const callee = try self.newExpr(.{ .variable = Symbols.wellKnown(.print) });
+    const arguments = try self.allocator.alloc(*const ast.Expr, 1);
+    arguments[0] = value;
+    const call_expr = try self.newExpr(.{ .call = .{
+        .callee = callee,
+        .arguments = arguments,
+    } });
+    return .{ .expression = call_expr };
 }
 
 fn returnStatement(self: *Parser) Error!ast.Stmt {
@@ -214,6 +283,9 @@ fn whileStatement(self: *Parser) Error!ast.Stmt {
 
 fn expressionStatement(self: *Parser) Error!ast.Stmt {
     const expr = try self.expression();
+    if (self.allow_trailing_expr and self.isAtEnd()) {
+        return .{ .expression = expr };
+    }
     _ = try self.consume(.semicolon, &.{.semicolon});
     return .{ .expression = expr };
 }
@@ -383,8 +455,10 @@ fn call(self: *Parser) Error!*const ast.Expr {
         if (self.match(&.{.lparen})) {
             expr = try self.finishCall(expr);
         } else if (self.match(&.{.dot})) {
-            const name = try self.consume(.identifier, &.{.identifier});
-            expr = try self.newExpr(.{ .get = .{ .object = expr, .name = name.lexeme } });
+            const name = try self.consumeMemberName();
+            expr = try self.newExpr(.{
+                .get = .{ .object = expr, .name = try self.internLexeme(name.lexeme) },
+            });
         } else break;
     }
 
@@ -430,16 +504,25 @@ fn primary(self: *Parser) Error!*const ast.Expr {
             .string = token.lexeme[1 .. token.lexeme.len - 1],
         } });
     }
+    if (self.match(&.{.symbol})) {
+        const token = self.previous();
+        const raw = token.lexeme[1..];
+        const spelling = if (raw.len >= 2 and raw[0] == '"')
+            raw[1 .. raw.len - 1]
+        else
+            raw;
+        return self.newExpr(.{ .literal = .{ .symbol = try self.internLexeme(spelling) } });
+    }
     if (self.match(&.{.identifier})) {
-        return self.newExpr(.{ .variable = self.previous().lexeme });
+        return self.newExpr(.{ .variable = try self.internLexeme(self.previous().lexeme) });
     }
     if (self.match(&.{.this})) {
         return self.newExpr(.this);
     }
     if (self.match(&.{.super})) {
         _ = try self.consume(.dot, &.{.dot});
-        const method = try self.consume(.identifier, &.{.identifier});
-        return self.newExpr(.{ .super = method.lexeme });
+        const method = try self.consumeMemberName();
+        return self.newExpr(.{ .super = try self.internLexeme(method.lexeme) });
     }
     if (self.match(&.{.lparen})) {
         const expr = try self.expression();
@@ -448,8 +531,8 @@ fn primary(self: *Parser) Error!*const ast.Expr {
     }
 
     return self.failUnexpected(&.{
-        .false,  .true,   .nil,        .this,   .super,
-        .number, .string, .identifier, .lparen,
+        .false,  .true,   .nil,    .this,       .super,
+        .number, .string, .symbol, .identifier, .lparen,
     });
 }
 
@@ -502,6 +585,11 @@ fn consume(self: *Parser, tag: Token.Tag, expected: []const Token.Tag) Error!Tok
     return self.failUnexpected(expected);
 }
 
+fn consumeMemberName(self: *Parser) Error!Token {
+    if (self.check(.identifier) or self.check(.print)) return self.advance();
+    return self.failUnexpected(&.{.identifier});
+}
+
 fn failUnexpected(self: *Parser, expected: []const Token.Tag) Error {
     const found = self.peek();
     self.diagnostic = .{
@@ -517,593 +605,4 @@ fn failAt(self: *Parser, token: Token, item: Diagnostic.Item) Error {
         .item = item,
     };
     return error.ParseError;
-}
-
-// Tests
-
-fn parseTest(arena: *std.heap.ArenaAllocator, source: []const u8) ![]const ast.Stmt {
-    const allocator = arena.allocator();
-    var tokenizer: Tokenizer = .init(source);
-    const tokens = try tokenizer.tokenize(allocator);
-    var parser: Parser = .init(allocator, tokens);
-    return parser.parse();
-}
-
-fn expectExpression(stmt: ast.Stmt) !*const ast.Expr {
-    return switch (stmt) {
-        .expression => |expr| expr,
-        else => error.ExpectedExpressionStatement,
-    };
-}
-
-fn expectVarDecl(stmt: ast.Stmt) !ast.VarDecl {
-    return switch (stmt) {
-        .var_decl => |decl| decl,
-        else => error.ExpectedVarDeclaration,
-    };
-}
-
-fn expectBlock(stmt: ast.Stmt) ![]const ast.Stmt {
-    return switch (stmt) {
-        .block => |statements| statements,
-        else => error.ExpectedBlock,
-    };
-}
-
-fn expectFunction(stmt: ast.Stmt) !ast.Function {
-    return switch (stmt) {
-        .function => |decl| decl,
-        else => error.ExpectedFunctionDeclaration,
-    };
-}
-
-fn expectClass(stmt: ast.Stmt) !ast.Class {
-    return switch (stmt) {
-        .class => |class| class,
-        else => error.ExpectedClassDeclaration,
-    };
-}
-
-fn expectIf(stmt: ast.Stmt) !ast.If {
-    return switch (stmt) {
-        .if_stmt => |if_stmt| if_stmt,
-        else => error.ExpectedIfStatement,
-    };
-}
-
-fn expectWhile(stmt: ast.Stmt) !ast.While {
-    return switch (stmt) {
-        .while_stmt => |while_stmt| while_stmt,
-        else => error.ExpectedWhileStatement,
-    };
-}
-
-fn expectPrint(stmt: ast.Stmt) !*const ast.Expr {
-    return switch (stmt) {
-        .print => |expr| expr,
-        else => error.ExpectedPrintStatement,
-    };
-}
-
-fn expectLiteral(expr: *const ast.Expr) !ast.Literal {
-    return switch (expr.*) {
-        .literal => |literal| literal,
-        else => error.ExpectedLiteral,
-    };
-}
-
-fn expectLiteralTag(expr: *const ast.Expr, tag: std.meta.Tag(ast.Literal)) !void {
-    try std.testing.expectEqual(tag, std.meta.activeTag(try expectLiteral(expr)));
-}
-
-fn expectBoolean(expr: *const ast.Expr) !bool {
-    return switch (try expectLiteral(expr)) {
-        .boolean => |value| value,
-        else => error.ExpectedBoolean,
-    };
-}
-
-fn expectNumber(expr: *const ast.Expr) !f64 {
-    return switch (try expectLiteral(expr)) {
-        .number => |value| value,
-        else => error.ExpectedNumber,
-    };
-}
-
-fn expectString(expr: *const ast.Expr) ![]const u8 {
-    return switch (try expectLiteral(expr)) {
-        .string => |value| value,
-        else => error.ExpectedString,
-    };
-}
-
-fn expectVariable(expr: *const ast.Expr) ![]const u8 {
-    return switch (expr.*) {
-        .variable => |name| name,
-        else => error.ExpectedVariable,
-    };
-}
-
-fn expectSuper(expr: *const ast.Expr) ![]const u8 {
-    return switch (expr.*) {
-        .super => |name| name,
-        else => error.ExpectedSuper,
-    };
-}
-
-const UnaryInfo = struct {
-    op: ast.UnaryOp,
-    operand: *const ast.Expr,
-};
-
-fn expectUnary(expr: *const ast.Expr) !UnaryInfo {
-    return switch (expr.*) {
-        .unary => |node| .{ .op = node.op, .operand = node.operand },
-        else => error.ExpectedUnary,
-    };
-}
-
-const BinaryInfo = struct {
-    left: *const ast.Expr,
-    op: ast.BinaryOp,
-    right: *const ast.Expr,
-};
-
-fn expectBinary(expr: *const ast.Expr) !BinaryInfo {
-    return switch (expr.*) {
-        .binary => |binary| .{
-            .left = binary.left,
-            .op = binary.op,
-            .right = binary.right,
-        },
-        else => error.ExpectedBinary,
-    };
-}
-
-const LogicalInfo = struct {
-    left: *const ast.Expr,
-    op: ast.LogicalOp,
-    right: *const ast.Expr,
-};
-
-fn expectLogical(expr: *const ast.Expr) !LogicalInfo {
-    return switch (expr.*) {
-        .logical => |logical| .{
-            .left = logical.left,
-            .op = logical.op,
-            .right = logical.right,
-        },
-        else => error.ExpectedLogical,
-    };
-}
-
-const AssignInfo = struct {
-    name: []const u8,
-    value: *const ast.Expr,
-};
-
-fn expectAssign(expr: *const ast.Expr) !AssignInfo {
-    return switch (expr.*) {
-        .assign => |assign| .{ .name = assign.name, .value = assign.value },
-        else => error.ExpectedAssignment,
-    };
-}
-
-const CallInfo = struct {
-    callee: *const ast.Expr,
-    arguments: []const *const ast.Expr,
-};
-
-fn expectCall(expr: *const ast.Expr) !CallInfo {
-    return switch (expr.*) {
-        .call => |node| .{ .callee = node.callee, .arguments = node.arguments },
-        else => error.ExpectedCall,
-    };
-}
-
-const GetInfo = struct {
-    object: *const ast.Expr,
-    name: []const u8,
-};
-
-fn expectGet(expr: *const ast.Expr) !GetInfo {
-    return switch (expr.*) {
-        .get => |get| .{ .object = get.object, .name = get.name },
-        else => error.ExpectedGet,
-    };
-}
-
-const SetInfo = struct {
-    object: *const ast.Expr,
-    name: []const u8,
-    value: *const ast.Expr,
-};
-
-fn expectSet(expr: *const ast.Expr) !SetInfo {
-    return switch (expr.*) {
-        .set => |set| .{
-            .object = set.object,
-            .name = set.name,
-            .value = set.value,
-        },
-        else => error.ExpectedSet,
-    };
-}
-
-fn containsTag(tags: []const Token.Tag, tag: Token.Tag) bool {
-    for (tags) |candidate| {
-        if (candidate == tag) return true;
-    }
-    return false;
-}
-
-test "parses an empty program" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "// nothing here\n");
-    try std.testing.expectEqual(@as(usize, 0), statements.len);
-}
-
-test "parses literals" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "nil; true; false; \"hello\"; 42.5;");
-    try std.testing.expectEqual(@as(usize, 5), statements.len);
-
-    try expectLiteralTag(try expectExpression(statements[0]), .nil);
-    try std.testing.expectEqual(true, try expectBoolean(try expectExpression(statements[1])));
-    try std.testing.expectEqual(false, try expectBoolean(try expectExpression(statements[2])));
-    try std.testing.expectEqualStrings("hello", try expectString(try expectExpression(statements[3])));
-    try std.testing.expectEqual(@as(f64, 42.5), try expectNumber(try expectExpression(statements[4])));
-}
-
-test "respects binary operator precedence" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "1 + 2 * 3 == 7;");
-    const root = try expectBinary(try expectExpression(statements[0]));
-    try std.testing.expectEqual(ast.BinaryOp.equal, root.op);
-
-    const addition = try expectBinary(root.left);
-    try std.testing.expectEqual(ast.BinaryOp.add, addition.op);
-    try std.testing.expectEqual(@as(f64, 1), try expectNumber(addition.left));
-
-    const multiplication = try expectBinary(addition.right);
-    try std.testing.expectEqual(ast.BinaryOp.multiply, multiplication.op);
-    try std.testing.expectEqual(@as(f64, 2), try expectNumber(multiplication.left));
-    try std.testing.expectEqual(@as(f64, 3), try expectNumber(multiplication.right));
-
-    try std.testing.expectEqual(@as(f64, 7), try expectNumber(root.right));
-}
-
-test "binary operators are left-associative" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "10 / 5 * 2;");
-    const root = try expectBinary(try expectExpression(statements[0]));
-    try std.testing.expectEqual(ast.BinaryOp.multiply, root.op);
-
-    const division = try expectBinary(root.left);
-    try std.testing.expectEqual(ast.BinaryOp.divide, division.op);
-    try std.testing.expectEqual(@as(f64, 10), try expectNumber(division.left));
-    try std.testing.expectEqual(@as(f64, 5), try expectNumber(division.right));
-    try std.testing.expectEqual(@as(f64, 2), try expectNumber(root.right));
-}
-
-test "parses unary operators" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "!-true;");
-    const bang = try expectUnary(try expectExpression(statements[0]));
-    try std.testing.expectEqual(ast.UnaryOp.bang, bang.op);
-
-    const minus = try expectUnary(bang.operand);
-    try std.testing.expectEqual(ast.UnaryOp.minus, minus.op);
-    try std.testing.expectEqual(true, try expectBoolean(minus.operand));
-}
-
-test "logical operators bind looser than equality" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "a or b and c == d;");
-    const root = try expectLogical(try expectExpression(statements[0]));
-    try std.testing.expectEqual(ast.LogicalOp.@"or", root.op);
-    try std.testing.expectEqualStrings("a", try expectVariable(root.left));
-
-    const and_expr = try expectLogical(root.right);
-    try std.testing.expectEqual(ast.LogicalOp.@"and", and_expr.op);
-    try std.testing.expectEqualStrings("b", try expectVariable(and_expr.left));
-
-    const equality_expr = try expectBinary(and_expr.right);
-    try std.testing.expectEqual(ast.BinaryOp.equal, equality_expr.op);
-}
-
-test "assignment is right-associative" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "a = b = c;");
-    const outer = try expectAssign(try expectExpression(statements[0]));
-    try std.testing.expectEqualStrings("a", outer.name);
-
-    const inner = try expectAssign(outer.value);
-    try std.testing.expectEqualStrings("b", inner.name);
-    try std.testing.expectEqualStrings("c", try expectVariable(inner.value));
-}
-
-test "assignment to a field produces a set" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "obj.field = value;");
-    const set = try expectSet(try expectExpression(statements[0]));
-    try std.testing.expectEqualStrings("field", set.name);
-    try std.testing.expectEqualStrings("obj", try expectVariable(set.object));
-    try std.testing.expectEqualStrings("value", try expectVariable(set.value));
-}
-
-test "rejects invalid assignment targets" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const allocator = arena.allocator();
-    var tokenizer: Tokenizer = .init("a + b = c;");
-    const tokens = try tokenizer.tokenize(allocator);
-    var parser: Parser = .init(allocator, tokens);
-
-    try std.testing.expectError(error.ParseError, parser.parse());
-    const diagnostic = parser.diagnostic.?;
-    try std.testing.expectEqual(
-        std.meta.Tag(Diagnostic.Item).invalid_assignment_target,
-        std.meta.activeTag(diagnostic.item),
-    );
-    try std.testing.expectEqual(@as(usize, 1), diagnostic.position.line);
-    try std.testing.expectEqual(@as(usize, 7), diagnostic.position.column);
-}
-
-test "parses call and field chains" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "foo(1, 2)(3).bar;");
-    const get = try expectGet(try expectExpression(statements[0]));
-    try std.testing.expectEqualStrings("bar", get.name);
-
-    const inner_call = try expectCall(get.object);
-    try std.testing.expectEqual(@as(usize, 1), inner_call.arguments.len);
-    try std.testing.expectEqual(@as(f64, 3), try expectNumber(inner_call.arguments[0]));
-
-    const outer_call = try expectCall(inner_call.callee);
-    try std.testing.expectEqual(@as(usize, 2), outer_call.arguments.len);
-    try std.testing.expectEqual(@as(f64, 1), try expectNumber(outer_call.arguments[0]));
-    try std.testing.expectEqual(@as(f64, 2), try expectNumber(outer_call.arguments[1]));
-    try std.testing.expectEqualStrings("foo", try expectVariable(outer_call.callee));
-}
-
-test "parses var declarations and blocks" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "{ var x = 1; var y; { print x; } }");
-    const outer = try expectBlock(statements[0]);
-    try std.testing.expectEqual(@as(usize, 3), outer.len);
-
-    const x = try expectVarDecl(outer[0]);
-    try std.testing.expectEqualStrings("x", x.name);
-    try std.testing.expectEqual(@as(f64, 1), try expectNumber(x.initializer.?));
-
-    const y = try expectVarDecl(outer[1]);
-    try std.testing.expectEqualStrings("y", y.name);
-    try std.testing.expect(y.initializer == null);
-
-    const inner = try expectBlock(outer[2]);
-    try std.testing.expectEqual(@as(usize, 1), inner.len);
-    try std.testing.expectEqualStrings("x", try expectVariable(try expectPrint(inner[0])));
-}
-
-test "parses if and while statements" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(
-        &arena,
-        "if (a < b) print a; else print b; while (i < 3) i = i + 1;",
-    );
-    try std.testing.expectEqual(@as(usize, 2), statements.len);
-
-    const if_stmt = try expectIf(statements[0]);
-    const condition = try expectBinary(if_stmt.condition);
-    try std.testing.expectEqual(ast.BinaryOp.less, condition.op);
-    try std.testing.expectEqualStrings("a", try expectVariable(try expectPrint(if_stmt.then_branch.*)));
-    try std.testing.expectEqualStrings("b", try expectVariable(try expectPrint(if_stmt.else_branch.?.*)));
-
-    const while_stmt = try expectWhile(statements[1]);
-    const while_condition = try expectBinary(while_stmt.condition);
-    try std.testing.expectEqual(ast.BinaryOp.less, while_condition.op);
-
-    const increment = try expectAssign(try expectExpression(while_stmt.body.*));
-    try std.testing.expectEqualStrings("i", increment.name);
-}
-
-test "desugars for loops" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "for (var i = 0; i < 3; i = i + 1) print i;");
-    const outer = try expectBlock(statements[0]);
-    try std.testing.expectEqual(@as(usize, 2), outer.len);
-
-    const initializer = try expectVarDecl(outer[0]);
-    try std.testing.expectEqualStrings("i", initializer.name);
-    try std.testing.expectEqual(@as(f64, 0), try expectNumber(initializer.initializer.?));
-
-    const loop = try expectWhile(outer[1]);
-    const condition = try expectBinary(loop.condition);
-    try std.testing.expectEqual(ast.BinaryOp.less, condition.op);
-
-    const body = try expectBlock(loop.body.*);
-    try std.testing.expectEqual(@as(usize, 2), body.len);
-    try std.testing.expectEqualStrings("i", try expectVariable(try expectPrint(body[0])));
-
-    const increment = try expectAssign(try expectExpression(body[1]));
-    try std.testing.expectEqualStrings("i", increment.name);
-    const addition = try expectBinary(increment.value);
-    try std.testing.expectEqual(ast.BinaryOp.add, addition.op);
-}
-
-test "desugars a bare for loop condition to true" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(&arena, "for (;;) print 1;");
-    const loop = try expectWhile(statements[0]);
-    try std.testing.expectEqual(true, try expectBoolean(loop.condition));
-}
-
-test "parses function declarations" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(
-        &arena,
-        "fun add(a, b) { var sum = a + b; return sum; }",
-    );
-    const add_decl = try expectFunction(statements[0]);
-    try std.testing.expectEqualStrings("add", add_decl.name);
-    try std.testing.expectEqual(@as(usize, 2), add_decl.parameters.len);
-    try std.testing.expectEqualStrings("a", add_decl.parameters[0]);
-    try std.testing.expectEqualStrings("b", add_decl.parameters[1]);
-
-    try std.testing.expectEqual(@as(usize, 2), add_decl.body.len);
-    const sum = try expectVarDecl(add_decl.body[0]);
-    try std.testing.expectEqualStrings("sum", sum.name);
-    const addition = try expectBinary(sum.initializer.?);
-    try std.testing.expectEqual(ast.BinaryOp.add, addition.op);
-
-    const returned = switch (add_decl.body[1]) {
-        .return_stmt => |value| value orelse return error.ExpectedReturnValue,
-        else => return error.ExpectedReturnStatement,
-    };
-    try std.testing.expectEqualStrings("sum", try expectVariable(returned));
-}
-
-test "parses class declarations" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const statements = try parseTest(
-        &arena,
-        "class Foo < Bar { init() { this.x = 1; } method() { return super.method(); } }",
-    );
-    const class = try expectClass(statements[0]);
-    try std.testing.expectEqualStrings("Foo", class.name);
-    try std.testing.expectEqualStrings("Bar", try expectVariable(class.superclass.?));
-    try std.testing.expectEqual(@as(usize, 2), class.methods.len);
-
-    const init_method = class.methods[0];
-    try std.testing.expectEqualStrings("init", init_method.name);
-    try std.testing.expectEqual(@as(usize, 0), init_method.parameters.len);
-
-    const set = try expectSet(try expectExpression(init_method.body[0]));
-    try std.testing.expectEqualStrings("x", set.name);
-    try std.testing.expectEqual(
-        std.meta.Tag(ast.Expr).this,
-        std.meta.activeTag(set.object.*),
-    );
-    try std.testing.expectEqual(@as(f64, 1), try expectNumber(set.value));
-
-    const method = class.methods[1];
-    try std.testing.expectEqualStrings("method", method.name);
-    const returned = switch (method.body[0]) {
-        .return_stmt => |value| value orelse return error.ExpectedReturnValue,
-        else => return error.ExpectedReturnStatement,
-    };
-    const super_call = try expectCall(returned);
-    try std.testing.expectEqualStrings("method", try expectSuper(super_call.callee));
-    try std.testing.expectEqual(@as(usize, 0), super_call.arguments.len);
-}
-
-test "reports a missing semicolon" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const allocator = arena.allocator();
-    var tokenizer: Tokenizer = .init("print 1");
-    const tokens = try tokenizer.tokenize(allocator);
-    var parser: Parser = .init(allocator, tokens);
-
-    try std.testing.expectError(error.ParseError, parser.parse());
-    const diagnostic = parser.diagnostic.?;
-    try std.testing.expectEqual(
-        std.meta.Tag(Diagnostic.Item).unexpected_token,
-        std.meta.activeTag(diagnostic.item),
-    );
-
-    const unexpected = diagnostic.item.unexpected_token;
-    try std.testing.expectEqual(Token.Tag.eof, unexpected.found.tag);
-    try std.testing.expectEqual(@as(usize, 1), diagnostic.position.line);
-    try std.testing.expectEqual(@as(usize, 8), diagnostic.position.column);
-    try std.testing.expect(containsTag(unexpected.expected, .semicolon));
-}
-
-test "reports a missing expression" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const allocator = arena.allocator();
-    var tokenizer: Tokenizer = .init("var x = ;");
-    const tokens = try tokenizer.tokenize(allocator);
-    var parser: Parser = .init(allocator, tokens);
-
-    try std.testing.expectError(error.ParseError, parser.parse());
-    const unexpected = parser.diagnostic.?.item.unexpected_token;
-    try std.testing.expectEqual(Token.Tag.semicolon, unexpected.found.tag);
-    try std.testing.expect(containsTag(unexpected.expected, .number));
-}
-
-test "reports an unclosed grouping" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const allocator = arena.allocator();
-    var tokenizer: Tokenizer = .init("(1 + 2;");
-    const tokens = try tokenizer.tokenize(allocator);
-    var parser: Parser = .init(allocator, tokens);
-
-    try std.testing.expectError(error.ParseError, parser.parse());
-    const diagnostic = parser.diagnostic.?;
-    const unexpected = diagnostic.item.unexpected_token;
-    try std.testing.expectEqual(Token.Tag.semicolon, unexpected.found.tag);
-    try std.testing.expectEqual(@as(usize, 7), diagnostic.position.column);
-    try std.testing.expect(containsTag(unexpected.expected, .rparen));
-}
-
-test "parses a small program" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const source =
-        \\// add two numbers
-        \\var a = 1;
-        \\var b = 2;
-        \\print a + b;
-    ;
-    const statements = try parseTest(&arena, source);
-    try std.testing.expectEqual(@as(usize, 3), statements.len);
-
-    const a = try expectVarDecl(statements[0]);
-    try std.testing.expectEqualStrings("a", a.name);
-    const b = try expectVarDecl(statements[1]);
-    try std.testing.expectEqualStrings("b", b.name);
-
-    const addition = try expectBinary(try expectPrint(statements[2]));
-    try std.testing.expectEqual(ast.BinaryOp.add, addition.op);
-    try std.testing.expectEqualStrings("a", try expectVariable(addition.left));
-    try std.testing.expectEqualStrings("b", try expectVariable(addition.right));
 }

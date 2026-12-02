@@ -1,0 +1,26 @@
+// ZigLox extension: eval, Object.instance_eval, and Class.class_eval.
+print eval("1 + 2 * 3"); // expect: 7
+eval("var dyn = 40;");
+print dyn + 2; // expect: 42
+
+class Point {
+  init(x, y) {
+    this.x = x;
+    this.y = y;
+  }
+}
+
+var p = Point(3, 4);
+print p.instance_eval("this.x * this.x + this.y * this.y"); // expect: 25
+print (7).instance_eval("this * 6"); // expect: 42
+
+Point.class_eval("
+  var label = :pt.toString();
+  describe() { return label; }
+  fun sum() { return this.x + this.y; }
+");
+print p.describe(); // expect: pt
+print p.sum(); // expect: 7
+
+Number.class_eval("cube() { return this * this * this; }");
+print (3).cube(); // expect: 27

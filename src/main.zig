@@ -83,14 +83,15 @@ fn run(init: std.process.Init) !u8 {
         return 1;
     };
 
-    var parser: ziglox.parse.Parser = .init(arena_alloc, tokens);
+    var symbols = try ziglox.Symbols.init(arena_alloc);
+    defer symbols.deinit(arena_alloc);
+
+    var parser: ziglox.parse.Parser = .init(arena_alloc, tokens, &symbols);
     const statements = parser.parse() catch |err| {
         printDiagnostic(path, parser.diagnostic, @errorName(err));
         return 1;
     };
 
-    var symbols = try ziglox.Symbols.init(arena_alloc);
-    defer symbols.deinit(arena_alloc);
     const artifact = ziglox.bytecode.Compiler.compile(arena_alloc, statements, &symbols) catch |err| {
         std.debug.print("{s}: compile error: {s}\n", .{ path, @errorName(err) });
         return 1;
@@ -115,17 +116,30 @@ fn run(init: std.process.Init) !u8 {
         }
     }
 
-    var output = ziglox.vm.Machine.Output.Buffer.init(gpa);
+    var output = ziglox.vm.Output.Buffer.init(gpa);
     defer output.deinit();
 
-    var machine = try ziglox.vm.Machine.init(gpa, gc, .{
+    const fs_loader: ziglox.vm.Loader.Filesystem = .{ .io = io };
+    var env = try ziglox.vm.Environment.init(gpa, gc, .{
         .output = output.output(),
+        .loader = fs_loader.loader(),
+    });
+    defer env.deinit();
+
+    var machine = ziglox.vm.Machine.init(gpa, &env, .{
         .enable_trace = enable_trace,
     });
     defer machine.deinit();
 
-    _ = machine.run(&artifact, &symbols) catch |err| {
+    machine.runArtifact(&artifact, &symbols, path) catch |err| {
         try writeStdout(io, output.slice());
+        if (err == error.ImportError or err == error.EvalError) {
+            if (env.last_diagnostic) |detail| {
+                const kind = if (err == error.ImportError) "import" else "eval";
+                std.debug.print("ziglox: {s} error: {s}\n", .{ kind, detail });
+                return 1;
+            }
+        }
         std.debug.print("ziglox: runtime error: {s}\n", .{@errorName(err)});
         return 1;
     };

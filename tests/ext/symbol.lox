@@ -1,0 +1,14 @@
+// ZigLox extension: first-class immediate Symbol values (:add, :.x, :=x, :"+").
+print :add; // expect: :add
+print :.prop; // expect: :.prop
+print :=prop; // expect: :=prop
+print :"+"; // expect: :+
+print :"unary -"; // expect: :unary -
+
+print :add == :add; // expect: true
+print :add == :sub; // expect: false
+print :add == "add"; // expect: false
+print !:add; // expect: false
+print :add.toString(); // expect: add
+print :.prop.toString(); // expect: .prop
+:hello.print(); // expect: :hello

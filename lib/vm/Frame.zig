@@ -9,7 +9,9 @@ const Frame = @This();
 
 /// Instruction stream for this frame (script or function body).
 code: []const Bytecode,
-/// Function identifier inside `Trace` (`0` = script, `1 + i` = `artifact.functions[i]`).
+/// Owning linked `Unit` identifier inside `Environment.units`.
+unit_id: u32 = 0,
+/// Function identifier inside `Trace` (`0` = script, `1 + i` = `unit.functions[i]`).
 func_id: u32 = 0,
 /// Program counter (index of the next instruction to execute).
 ip: usize = 0,
@@ -37,6 +39,7 @@ pub fn maxRegisterCount(code: []const Bytecode, min_regs: usize) usize {
             .jump => 0,
             .jump_if_false => |x| @as(usize, x.cond) + 1,
             .ret => |r| @as(usize, r) + 1,
+            .load_global_object => |dst| @as(usize, dst) + 1,
             .get_global => |x| @as(usize, x.dst) + 1,
             .define_global => |x| @as(usize, x.src) + 1,
             .set_global => |x| @as(usize, x.src) + 1,

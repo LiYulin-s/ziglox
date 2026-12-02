@@ -1,0 +1,12 @@
+// ZigLox extension: print is a method on Object, reachable on every value and overridable.
+123.print(); // expect: 123
+"hello".print(); // expect: hello
+var p = 456.print;
+p(); // expect: 456
+
+class Custom {
+  print() {
+    System.show("custom-print");
+  }
+}
+Custom().print(); // expect: custom-print

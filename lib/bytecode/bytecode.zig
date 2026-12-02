@@ -36,6 +36,7 @@ pub const Bytecode = union(enum) {
     jump_if_false: struct { cond: Register, target: u32 },
     ret: Register,
 
+    load_global_object: Register,
     get_global: struct { dst: Register, name: Symbol },
     define_global: GlobalWrite,
     set_global: GlobalWrite,

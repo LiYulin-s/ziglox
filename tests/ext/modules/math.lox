@@ -1,0 +1,18 @@
+// nontest
+System.show("init math");
+
+var OFFSET = 5;
+
+fun addOffset(x) {
+  return x + OFFSET;
+}
+
+class Counter {
+  init(start) {
+    this.v = start;
+  }
+  inc() {
+    this.v = this.v + 1;
+    return this.v;
+  }
+}

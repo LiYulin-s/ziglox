@@ -1,0 +1,7 @@
+// nontest
+var math = import("../math");
+
+fun compute(n) {
+  var c = math.Counter(math.addOffset(n));
+  return c.inc();
+}

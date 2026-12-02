@@ -39,6 +39,7 @@ pub const Token = struct {
         identifier,
         string,
         number,
+        symbol,
 
         // Keywords.
         @"and",

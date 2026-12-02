@@ -1,0 +1,14 @@
+// ZigLox extension: core classes are first-class globals in Environment.
+print Object; // expect: Object
+print Nil; // expect: Nil
+print Boolean; // expect: Boolean
+print Number; // expect: Number
+print Symbol; // expect: Symbol
+print String; // expect: String
+print Class; // expect: Class
+print Module; // expect: Module
+
+class Tag < Object {
+  name() { return "tag"; }
+}
+print Tag().name(); // expect: tag

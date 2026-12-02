@@ -1,0 +1,9 @@
+// ZigLox extension: isolated, cached import(string) with relative resolution and .lox fallback.
+var m1 = import("modules/math.lox"); // expect: init math
+var m2 = import("./modules/math");
+print m1 == m2; // expect: true
+print m1; // expect: Module instance
+print m1.addOffset(10); // expect: 15
+
+var h = import("modules/sub/helper");
+print h.compute(20); // expect: 26

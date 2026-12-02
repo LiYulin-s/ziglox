@@ -17,13 +17,14 @@ pub const Slot = union(enum) {
     nil,
     boolean: bool,
     number: f64,
+    symbol: u32,
     heap: *Value,
 
     pub fn isTruthy(self: Slot) bool {
         return switch (self) {
             .nil => false,
             .boolean => |b| b,
-            .number, .heap => true,
+            .number, .symbol, .heap => true,
         };
     }
 
@@ -33,6 +34,7 @@ pub const Slot = union(enum) {
             .nil => true,
             .boolean => |v| v == b.boolean,
             .number => |v| v == b.number,
+            .symbol => |v| v == b.symbol,
             .heap => |v| blk: {
                 const other = b.heap;
                 if (v == other) break :blk true;
@@ -51,6 +53,7 @@ pub const RawSlot = extern struct {
         nil,
         boolean,
         number,
+        symbol,
         heap,
     };
 
@@ -64,6 +67,7 @@ pub const RawSlot = extern struct {
             .nil => .nil,
             .boolean => |b| .{ .kind = .boolean, .data = .{ .boolean = b } },
             .number => |n| .{ .kind = .number, .data = .{ .number = n } },
+            .symbol => |s| .{ .kind = .symbol, .data = .{ .symbol = s } },
             .heap => |v| .{ .kind = .heap, .data = .{ .heap = v } },
         };
     }
@@ -73,6 +77,7 @@ pub const RawSlot = extern struct {
             .nil => .nil,
             .boolean => .{ .boolean = self.data.boolean },
             .number => .{ .number = self.data.number },
+            .symbol => .{ .symbol = self.data.symbol },
             .heap => .{ .heap = @ptrCast(@alignCast(self.data.heap.?)) },
         };
     }
@@ -97,27 +102,23 @@ pub fn tagOf(val: *const Value) Tag {
 /// Function closure with an inline trailing `[upvalue_count]*Value` array.
 pub const Closure = extern struct {
     tag: Tag = .closure,
+    unit_id: u32,
     func_index: u32,
     upvalue_count: u32,
-    name_ptr: [*]const u8,
-    name_len: usize,
+    name: Symbol,
 
     pub const trailing_offset: usize = std.mem.alignForward(usize, @sizeOf(Closure), @alignOf(*Value));
     pub const alloc_align: std.mem.Alignment = std.mem.Alignment.of(Closure).max(.of(*Value));
 
-    pub fn nameSlice(self: *const Closure) []const u8 {
-        return self.name_ptr[0..self.name_len];
-    }
-
-    pub fn alloc(gc: Gc, name: []const u8, func_index: u32, upvalue_count: u32) Gc.Error!*Value {
+    pub fn alloc(gc: Gc, name: Symbol, unit_id: u32, func_index: u32, upvalue_count: u32) Gc.Error!*Value {
         const bytes = trailing_offset + @as(usize, upvalue_count) * @sizeOf(*Value);
         const val = try gc.alloc(bytes, alloc_align);
         const hdr = val.heapAs(Closure);
         hdr.* = .{
+            .unit_id = unit_id,
             .func_index = func_index,
             .upvalue_count = 0, // Incremented as each upvalue is attached for OOM safety.
-            .name_ptr = name.ptr,
-            .name_len = name.len,
+            .name = name,
         };
         return val;
     }
@@ -166,21 +167,15 @@ pub const Upvalue = extern struct {
 /// Runtime class (used for both built-in types and user-defined Lox classes).
 pub const Class = extern struct {
     tag: Tag = .class,
-    name_ptr: [*]const u8,
-    name_len: usize,
+    name: Symbol,
     superclass: ?*Value = null,
     methods: ?*Value = null,
 
-    pub fn nameSlice(self: *const Class) []const u8 {
-        return self.name_ptr[0..self.name_len];
-    }
-
-    pub fn alloc(gc: Gc, name: []const u8, superclass: ?*Value) Gc.Error!*Value {
+    pub fn alloc(gc: Gc, name: Symbol, superclass: ?*Value) Gc.Error!*Value {
         const val = try gc.create(Class);
         errdefer gc.deref(null, val);
         val.heapAs(Class).* = .{
-            .name_ptr = name.ptr,
-            .name_len = name.len,
+            .name = name,
             .superclass = null,
             .methods = null,
         };
@@ -386,7 +381,7 @@ const Tracing = @import("../gc/Tracing.zig");
 test "GcTable grows, updates, overwrites, and releases owned values cleanly on both collectors" {
     const run = struct {
         fn check(gc: Gc) !void {
-            const cls = try Class.alloc(gc, "TestClass", null);
+            const cls = try Class.alloc(gc, 0, null);
             try gc.ref(gc.root, cls);
             gc.deref(null, cls);
 
@@ -433,18 +428,20 @@ test "Closure handles both zero and multiple aligned upvalues" {
     defer rc.deinit();
     const gc = rc.gc();
 
-    const empty = try Closure.alloc(gc, "empty", 0, 0);
+    const empty = try Closure.alloc(gc, 0, 0, 0, 0);
     try testing.expectEqual(@as(usize, 0), Closure.upvalues(empty).len);
     gc.deref(null, empty);
     try testing.expectEqual(@as(usize, 0), rc.live_objects);
 
-    const cl = try Closure.alloc(gc, "cl", 1, 2);
+    const cl = try Closure.alloc(gc, 1, 2, 1, 2);
     const uv0 = try Upvalue.allocOpen(gc, 3);
     const uv1 = try Upvalue.allocOpen(gc, 5);
     try Closure.pushUpvalue(gc, cl, uv0);
     try Closure.pushUpvalue(gc, cl, uv1);
     gc.deref(null, uv0);
     gc.deref(null, uv1);
+
+    try testing.expectEqual(@as(u32, 2), cl.heapAs(Closure).unit_id);
 
     const uvs = Closure.upvalues(cl);
     try testing.expectEqual(@as(usize, 2), uvs.len);

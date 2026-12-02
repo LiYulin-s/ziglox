@@ -60,6 +60,7 @@ pub fn next(self: *Tokenizer) Error!Token {
         '<' => return self.make(if (self.match('=')) .less_equal else .less, start, line, column),
         '0'...'9' => return self.number(start, line, column),
         '"' => return self.string(start, line, column),
+        ':' => return self.symbol(start, line, column),
         else => {
             if (isAlpha(byte)) return self.identifier(start, line, column);
             self.diagnostic = .{
@@ -196,6 +197,44 @@ fn string(self: *Tokenizer, start: usize, line: usize, column: usize) Error!Toke
     }
 }
 
+fn symbol(self: *Tokenizer, start: usize, line: usize, column: usize) Error!Token {
+    if (self.peekByte()) |next_byte| {
+        if (next_byte == '"') {
+            _ = self.advance();
+            while (true) {
+                const b = self.advance() orelse {
+                    self.diagnostic = .{
+                        .position = .{ .line = line, .column = column },
+                        .item = .unterminated_string,
+                    };
+                    return error.UnterminatedString;
+                };
+                if (b == '"') return self.make(.symbol, start, line, column);
+            }
+        }
+        if ((next_byte == '.' or next_byte == '=') and self.peekNext() != null and isAlpha(self.peekNext().?)) {
+            _ = self.advance();
+            while (self.peekByte()) |b| {
+                if (!isAlphanumeric(b)) break;
+                _ = self.advance();
+            }
+            return self.make(.symbol, start, line, column);
+        }
+        if (isAlpha(next_byte)) {
+            while (self.peekByte()) |b| {
+                if (!isAlphanumeric(b)) break;
+                _ = self.advance();
+            }
+            return self.make(.symbol, start, line, column);
+        }
+    }
+    self.diagnostic = .{
+        .position = .{ .line = line, .column = column },
+        .item = .{ .unexpected_character = ':' },
+    };
+    return error.UnexpectedCharacter;
+}
+
 fn isAlpha(byte: u8) bool {
     return std.ascii.isAlphabetic(byte) or byte == '_';
 }
@@ -301,4 +340,19 @@ test "reports unterminated strings" {
         std.meta.Tag(Diagnostic.Item).unterminated_string,
         std.meta.activeTag(diagnostic.item),
     );
+}
+
+test "scans symbol literals and rejects bare colon" {
+    var tokenizer: Tokenizer = .init(":add :.x :=x :\"+\" :\"unary -\"");
+    const expected = [_][]const u8{ ":add", ":.x", ":=x", ":\"+\"", ":\"unary -\"" };
+    for (expected) |lex| {
+        const tok = try tokenizer.next();
+        try std.testing.expectEqual(Token.Tag.symbol, tok.tag);
+        try std.testing.expectEqualStrings(lex, tok.lexeme);
+    }
+    try std.testing.expectEqual(Token.Tag.eof, (try tokenizer.next()).tag);
+
+    var bad: Tokenizer = .init(": 123");
+    try std.testing.expectError(error.UnexpectedCharacter, bad.next());
+    try std.testing.expectEqual(@as(u8, ':'), bad.diagnostic.?.item.unexpected_character);
 }

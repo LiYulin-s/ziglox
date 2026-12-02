@@ -1,0 +1,7 @@
+// ZigLox extension: Smalltalk-style System module and bound methods.
+System.show("via module"); // expect: via module
+var p = System.show;
+p("via bound"); // expect: via bound
+var t1 = System.clock();
+var t2 = clock();
+print t2 >= t1; // expect: true

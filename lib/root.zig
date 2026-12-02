@@ -15,12 +15,17 @@ test {
     _ = gc.Refcount;
     _ = gc.Tracing;
     _ = vm;
+    _ = vm.Environment;
     _ = vm.Machine;
+    _ = vm.Unit;
     _ = vm.Frame;
     _ = vm.Trace;
     _ = vm.object;
+    _ = @import("vm/tests.zig");
     _ = bytecode.Compiler;
+    _ = @import("bytecode/tests.zig");
     _ = Symbols;
     _ = @import("parse/Parser.zig");
+    _ = @import("parse/tests.zig");
     _ = @import("parse/Tokenizer.zig");
 }

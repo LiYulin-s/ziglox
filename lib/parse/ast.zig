@@ -1,7 +1,11 @@
 //! Abstract syntax tree for the Lox programming language.
 //!
-//! Nodes borrow identifier and string lexemes from the tokenizer source. They
-//! are allocated by the parser's allocator; callers typically use an arena.
+//! Identifiers, member selectors, parameter names, and `:symbol` literals are
+//! interned as `Symbol` IDs during parsing. String literals borrow unescaped
+//! slices from the tokenizer source; nodes are allocated in the parser's arena.
+
+const Symbols = @import("../Symbols.zig");
+pub const Symbol = Symbols.Symbol;
 
 /// A Lox expression.
 pub const Expr = union(enum) {
@@ -10,19 +14,21 @@ pub const Expr = union(enum) {
     unary: Unary,
     binary: Binary,
     logical: Logical,
-    variable: []const u8,
+    variable: Symbol,
     assign: Assign,
     call: Call,
     get: Get,
     set: Set,
     this,
-    super: []const u8,
+    super: Symbol,
 };
 
 pub const Literal = union(enum) {
     number: f64,
     /// Unescaped contents of a string literal, without the quotes.
     string: []const u8,
+    /// Interned `Symbol` ID of a `:symbol` literal.
+    symbol: Symbol,
     boolean: bool,
     nil,
 };
@@ -68,7 +74,7 @@ pub const Logical = struct {
 };
 
 pub const Assign = struct {
-    name: []const u8,
+    name: Symbol,
     value: *const Expr,
 };
 
@@ -79,19 +85,18 @@ pub const Call = struct {
 
 pub const Get = struct {
     object: *const Expr,
-    name: []const u8,
+    name: Symbol,
 };
 
 pub const Set = struct {
     object: *const Expr,
-    name: []const u8,
+    name: Symbol,
     value: *const Expr,
 };
 
 /// A statement or declaration.
 pub const Stmt = union(enum) {
     expression: *const Expr,
-    print: *const Expr,
     var_decl: VarDecl,
     block: []const Stmt,
     if_stmt: If,
@@ -102,7 +107,7 @@ pub const Stmt = union(enum) {
 };
 
 pub const VarDecl = struct {
-    name: []const u8,
+    name: Symbol,
     initializer: ?*const Expr,
 };
 
@@ -118,13 +123,13 @@ pub const While = struct {
 };
 
 pub const Function = struct {
-    name: []const u8,
-    parameters: []const []const u8,
+    name: Symbol,
+    parameters: []const Symbol,
     body: []const Stmt,
 };
 
 pub const Class = struct {
-    name: []const u8,
+    name: Symbol,
     /// The superclass as a variable expression, if one was declared.
     superclass: ?*const Expr,
     methods: []const Function,

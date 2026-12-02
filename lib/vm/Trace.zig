@@ -13,10 +13,12 @@
 
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
+const Symbols = @import("../Symbols.zig");
 const Gc = @import("../value/Gc.zig");
 const Value = @import("../value/Value.zig");
 const obj = @import("object.zig");
 
+const Symbol = bytecode.Symbol;
 const Bytecode = bytecode.Bytecode;
 const Compiler = bytecode.Compiler;
 const Slot = obj.Slot;
@@ -44,6 +46,7 @@ pub const ArgKind = enum(u8) {
     nil,
     boolean,
     number,
+    symbol,
     string,
     object,
 
@@ -52,6 +55,7 @@ pub const ArgKind = enum(u8) {
             .nil => .nil,
             .boolean => .boolean,
             .number => .number,
+            .symbol => .symbol,
             .heap => |v| switch (v.head.kind) {
                 .string => .string,
                 .object => .object,
@@ -67,14 +71,16 @@ pub const Target = union(enum) {
     native_method: *const anyopaque,
     /// Direct class method closure (`*Value`, retained while in chain).
     closure: *Value,
-    /// `send "call"` targeting a closure with a specific `func_index` (no `*Value` retention).
-    closure_func: u32,
+    /// `send "call"` targeting a closure with packed `(unit_id << 32) | func_index` (no `*Value` retention).
+    closure_func: u64,
     /// Bound method underlying target (`*Value` closure or native method, retained while in chain).
     bound_target: *Value,
     /// Class constructor call with cached optional `init` method (`*Value`, retained while in chain).
     constructor: struct { init_method: ?*Value },
     /// Instance field read/write hit (profiles class for future Shapes / Hidden Classes).
     instance_field,
+    /// Module global call resolved via fallback to `Environment.global_object` fields.
+    env_global_field,
     /// Getter that resolved to a class method (`*Value`, retained while in chain).
     method_getter: *Value,
 };
@@ -154,7 +160,7 @@ pub const CallSite = struct {
 
 pub const FunctionProfile = struct {
     func_id: u32,
-    name: []const u8,
+    name: Symbol,
     calls: u64 = 0,
     backedges: u64 = 0,
     hot_notified: bool = false,
@@ -228,6 +234,16 @@ pub fn init(
     artifact: *const Compiler.Artifact,
     options: Options,
 ) Gc.Error!Trace {
+    return initTranslated(gpa, gc, artifact, null, options);
+}
+
+pub fn initTranslated(
+    gpa: std.mem.Allocator,
+    gc: Gc,
+    artifact: *const Compiler.Artifact,
+    sym_map: ?[]const Symbols.ResolvedSymbol,
+    options: Options,
+) Gc.Error!Trace {
     const func_count = 1 + artifact.functions.len;
     const functions = try gpa.alloc(FunctionProfile, func_count);
     errdefer gpa.free(functions);
@@ -253,7 +269,7 @@ pub fn init(
 
     functions[0] = .{
         .func_id = 0,
-        .name = "<script>",
+        .name = Symbols.wellKnown(.script),
         .site_offset = op_cursor,
         .code_len = @intCast(artifact.code.len),
     };
@@ -263,7 +279,7 @@ pub fn init(
         const fid: u32 = @intCast(i + 1);
         functions[fid] = .{
             .func_id = fid,
-            .name = f.name,
+            .name = if (sym_map) |m| m[f.name].id else f.name,
             .site_offset = op_cursor,
             .code_len = @intCast(f.code.len),
         };
@@ -381,7 +397,7 @@ pub inline fn lookup(
     guard_class: *Value,
     class_epoch: u32,
     arg0_kind: ArgKind,
-    closure_func_opt: ?u32,
+    closure_func_opt: ?u64,
 ) ?*const OverloadEntry {
     const len = site.len;
     var i: usize = 0;
@@ -510,7 +526,7 @@ fn retainEntry(self: *Trace, entry: OverloadEntry) Gc.Error!void {
         .bound_target => |v| try self.gc.ref(self.gc.root, v),
         .method_getter => |v| try self.gc.ref(self.gc.root, v),
         .constructor => |c| if (c.init_method) |v| try self.gc.ref(self.gc.root, v),
-        .native_method, .closure_func, .instance_field => {},
+        .native_method, .closure_func, .instance_field, .env_global_field => {},
     }
 }
 
@@ -520,7 +536,7 @@ fn releaseEntry(self: *Trace, entry: OverloadEntry) void {
         .bound_target => |v| self.gc.deref(self.gc.root, v),
         .method_getter => |v| self.gc.deref(self.gc.root, v),
         .constructor => |c| if (c.init_method) |v| self.gc.deref(self.gc.root, v),
-        .native_method, .closure_func, .instance_field => {},
+        .native_method, .closure_func, .instance_field, .env_global_field => {},
     }
     self.gc.deref(self.gc.root, entry.guard_class);
 }
@@ -599,7 +615,7 @@ test "overload chain transitions uninit -> mono -> poly -> mega and releases GC 
     // Create 5 distinct classes and push them through the 4-entry chain.
     var classes: [5]*Value = undefined;
     for (&classes) |*slot| {
-        slot.* = try obj.Class.alloc(g, "C", null);
+        slot.* = try obj.Class.alloc(g, 0, null);
     }
     defer for (classes) |c| g.deref(null, c);
 
@@ -648,7 +664,7 @@ test "class_epoch change invalidates site chain cleanly" {
     var trace = try Trace.init(testing.allocator, g, &artifact, .{});
     defer trace.deinit();
 
-    const cls = try obj.Class.alloc(g, "A", null);
+    const cls = try obj.Class.alloc(g, 0, null);
     try g.ref(g.root, cls);
     defer g.deref(g.root, cls);
 

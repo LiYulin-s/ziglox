@@ -5,13 +5,14 @@ pub const Kind = enum(u8) {
     nil,
     boolean,
     number,
+    symbol,
     root,
     string,
     object,
 
     pub fn isSimple(self: Kind) bool {
         return switch (self) {
-            .nil, .boolean, .number => true,
+            .nil, .boolean, .number, .symbol => true,
             .root, .string, .object => false,
         };
     }
@@ -45,6 +46,7 @@ pub const Header = extern struct {
 pub const Data = extern union {
     boolean: bool,
     number: f64,
+    symbol: u32,
     heap: ?*anyopaque,
 };
 
@@ -73,6 +75,15 @@ pub fn number(value: f64) Value {
 pub fn asNumber(self: Value) f64 {
     std.debug.assert(self.head.kind == .number);
     return self.data.number;
+}
+
+pub fn symbol(id: u32) Value {
+    return .{ .head = .{ .kind = .symbol }, .data = .{ .symbol = id } };
+}
+
+pub fn asSymbol(self: Value) u32 {
+    std.debug.assert(self.head.kind == .symbol);
+    return self.data.symbol;
 }
 
 pub fn initHeap(kind: Kind, size: u32, alignment: std.mem.Alignment, data: ?*anyopaque) Value {

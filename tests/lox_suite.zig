@@ -7,6 +7,7 @@
 //!
 //! Optional CLI flags (via `zig build test-lox -- [flags]`):
 //!   --verbose   Log timing and outcome for every individual test.
+//!   --ext       Run only `tests/ext/*.lox` (ZigLox extension tests).
 //!   --bench     Run `tests/lox/benchmark/*.lox` instead of the correctness suite.
 //!   --pressure  Run `tests/pressure/*.lox` with expectation checks and timing comparison.
 //!   --no-trace  Disable side-channel Trace / overload chains (for A/B speed comparison).
@@ -147,12 +148,12 @@ fn compileSource(gpa: std.mem.Allocator, source: []const u8) !CompileResult {
         arena.deinit();
         return .{ .err = @errorName(err) };
     };
-    var parser: ziglox.parse.Parser = .init(arena_alloc, tokens);
+    var symbols = try ziglox.Symbols.init(arena_alloc);
+    var parser: ziglox.parse.Parser = .init(arena_alloc, tokens, &symbols);
     const stmts = parser.parse() catch |err| {
         arena.deinit();
         return .{ .err = @errorName(err) };
     };
-    var symbols = try ziglox.Symbols.init(arena_alloc);
     const artifact = ziglox.bytecode.Compiler.compile(arena_alloc, stmts, &symbols) catch |err| {
         arena.deinit();
         return .{ .err = @errorName(err) };
@@ -177,15 +178,23 @@ fn executeProgram(
     gpa: std.mem.Allocator,
     gc: ziglox.Gc,
     prog: *const CompiledProgram,
+    origin_path: ?[]const u8,
     max_frames: usize,
     enable_trace: bool,
 ) !ExecResult {
-    var out_buf = ziglox.vm.Machine.Output.Buffer.init(gpa);
+    var out_buf = ziglox.vm.Output.Buffer.init(gpa);
     errdefer out_buf.deinit();
 
+    const fs_loader: ziglox.vm.Loader.Filesystem = .{ .io = io };
+
     const t0 = std.Io.Clock.awake.now(io);
-    var vm = try ziglox.vm.Machine.init(gpa, gc, .{
+    var env = try ziglox.vm.Environment.init(gpa, gc, .{
         .output = out_buf.output(),
+        .loader = fs_loader.loader(),
+    });
+    defer env.deinit();
+
+    var vm = ziglox.vm.Machine.init(gpa, &env, .{
         .max_frames = max_frames,
         .enable_trace = enable_trace,
     });
@@ -198,7 +207,7 @@ fn executeProgram(
     defer if (trace_opt) |*t| t.deinit();
 
     const trace_ptr: ?*ziglox.vm.Trace = if (trace_opt) |*t| t else null;
-    _ = vm.runWithTrace(&prog.artifact, &prog.symbols, trace_ptr) catch |err| {
+    vm.runArtifactWithTrace(&prog.artifact, &prog.symbols, origin_path, trace_ptr) catch |err| {
         const dt = elapsedNs(io, t0);
         return .{
             .outcome = .runtime_error,
@@ -327,15 +336,17 @@ fn runBenchmarks(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, paths: []c
             },
             .ok => |*prog| {
                 defer prog.deinit();
+                const full_path = try std.Io.Dir.path.join(gpa, &.{ "tests/lox", rel_path });
+                defer gpa.free(full_path);
 
                 var rc = ziglox.gc.Refcount.init(gpa);
                 defer rc.deinit();
-                const rc_res = try executeProgram(io, gpa, rc.gc(), prog, 256, enable_trace);
+                const rc_res = try executeProgram(io, gpa, rc.gc(), prog, full_path, 256, enable_trace);
                 defer gpa.free(rc_res.stdout);
 
                 var tr = ziglox.gc.Tracing.init(gpa, .{ .initial_threshold = 64 * 1024, .growth_factor = 2 });
                 defer tr.deinit();
-                const tr_res = try executeProgram(io, gpa, tr.gc(), prog, 256, enable_trace);
+                const tr_res = try executeProgram(io, gpa, tr.gc(), prog, full_path, 256, enable_trace);
                 defer gpa.free(tr_res.stdout);
 
                 log.info("{s:<28} {d:>8.2}ms {d:>10.2}ms {d:>10.2}ms {d:>8}", .{
@@ -412,10 +423,12 @@ fn runPressureSuite(io: std.Io, gpa: std.mem.Allocator, enable_trace: bool) !voi
             },
             .ok => |*prog| {
                 defer prog.deinit();
+                const full_path = try std.Io.Dir.path.join(gpa, &.{ "tests/pressure", rel_path });
+                defer gpa.free(full_path);
 
                 var rc = ziglox.gc.Refcount.init(gpa);
                 defer rc.deinit();
-                const rc_res = try executeProgram(io, gpa, rc.gc(), prog, 256, enable_trace);
+                const rc_res = try executeProgram(io, gpa, rc.gc(), prog, full_path, 256, enable_trace);
                 defer gpa.free(rc_res.stdout);
                 const rc_ok = try verifyResult(gpa, "refcount", rel_path, exp, rc_res.outcome, rc_res.err_name, rc_res.stdout, &failures);
 
@@ -424,7 +437,7 @@ fn runPressureSuite(io: std.Io, gpa: std.mem.Allocator, enable_trace: bool) !voi
                     .growth_factor = 2,
                 });
                 defer tr.deinit();
-                const tr_res = try executeProgram(io, gpa, tr.gc(), prog, 256, enable_trace);
+                const tr_res = try executeProgram(io, gpa, tr.gc(), prog, full_path, 256, enable_trace);
                 defer gpa.free(tr_res.stdout);
                 const tr_ok = try verifyResult(gpa, "tracing", rel_path, exp, tr_res.outcome, tr_res.err_name, tr_res.stdout, &failures);
 
@@ -485,11 +498,13 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var verbose = false;
+    var ext_only = false;
     var bench_mode = false;
     var pressure_mode = false;
     var enable_trace = true;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) verbose = true;
+        if (std.mem.eql(u8, arg, "--ext")) ext_only = true;
         if (std.mem.eql(u8, arg, "--bench")) bench_mode = true;
         if (std.mem.eql(u8, arg, "--pressure")) pressure_mode = true;
         if (std.mem.eql(u8, arg, "--no-trace")) enable_trace = false;
@@ -500,7 +515,56 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var dir = try std.Io.Dir.cwd().openDir(io, "tests/lox", .{ .iterate = true });
+    if (bench_mode) {
+        var dir = try std.Io.Dir.cwd().openDir(io, "tests/lox", .{ .iterate = true });
+        defer dir.close(io);
+
+        var paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (paths.items) |p| gpa.free(p);
+            paths.deinit(gpa);
+        }
+
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (shouldSkipPath(entry.path, true)) continue;
+            try paths.append(gpa, try gpa.dupe(u8, entry.path));
+        }
+
+        std.mem.sort([]u8, paths.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+
+        try runBenchmarks(io, gpa, dir, paths.items, enable_trace);
+        return;
+    }
+
+    var all_ok = true;
+    if (!ext_only) {
+        if (!try runCorrectnessSuite(io, gpa, "tests/lox", "Lox official testsuite", true, verbose, enable_trace)) {
+            all_ok = false;
+        }
+    }
+    if (!try runCorrectnessSuite(io, gpa, "tests/ext", "ZigLox extension suite", false, verbose, enable_trace)) {
+        all_ok = false;
+    }
+    if (!all_ok) std.process.exit(1);
+}
+
+fn runCorrectnessSuite(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    root_dir: []const u8,
+    label: []const u8,
+    filter_official: bool,
+    verbose: bool,
+    enable_trace: bool,
+) !bool {
+    var dir = try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
     defer dir.close(io);
 
     var paths: std.ArrayList([]u8) = .empty;
@@ -513,7 +577,11 @@ pub fn main(init: std.process.Init) !void {
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        if (shouldSkipPath(entry.path, bench_mode)) continue;
+        if (filter_official) {
+            if (shouldSkipPath(entry.path, false)) continue;
+        } else {
+            if (!std.mem.endsWith(u8, entry.path, ".lox")) continue;
+        }
         try paths.append(gpa, try gpa.dupe(u8, entry.path));
     }
 
@@ -523,14 +591,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }.lessThan);
 
-    if (bench_mode) {
-        try runBenchmarks(io, gpa, dir, paths.items, enable_trace);
-        return;
-    }
-
     const suite_start = std.Io.Clock.awake.now(io);
-    log.info("starting Lox official testsuite ({d} candidate files, optimize={s}, trace={}, tracing_threshold={d}B)", .{
-        paths.items.len, @tagName(builtin.mode), enable_trace, tracing_threshold_bytes,
+    log.info("starting {s} ({d} candidate files, optimize={s}, trace={}, tracing_threshold={d}B)", .{
+        label, paths.items.len, @tagName(builtin.mode), enable_trace, tracing_threshold_bytes,
     });
 
     var failures: std.ArrayList([]u8) = .empty;
@@ -597,11 +660,13 @@ pub fn main(init: std.process.Init) !void {
             .ok => |*prog| {
                 defer prog.deinit();
                 executed_count += 1;
+                const full_path = try std.Io.Dir.path.join(gpa, &.{ root_dir, rel_path });
+                defer gpa.free(full_path);
 
                 {
                     var rc = ziglox.gc.Refcount.init(gpa);
                     defer rc.deinit();
-                    const res = try executeProgram(io, gpa, rc.gc(), prog, 64, enable_trace);
+                    const res = try executeProgram(io, gpa, rc.gc(), prog, full_path, 64, enable_trace);
                     defer gpa.free(res.stdout);
                     rc_ns = res.exec_ns;
                     rc_ok = try verifyResult(gpa, "refcount", rel_path, exp, res.outcome, res.err_name, res.stdout, &failures);
@@ -612,7 +677,7 @@ pub fn main(init: std.process.Init) !void {
                         .growth_factor = 2,
                     });
                     defer tr.deinit();
-                    const res = try executeProgram(io, gpa, tr.gc(), prog, 64, enable_trace);
+                    const res = try executeProgram(io, gpa, tr.gc(), prog, full_path, 64, enable_trace);
                     defer gpa.free(res.stdout);
                     tr_ns = res.exec_ns;
                     tr_cols = tr.collections;
@@ -714,6 +779,7 @@ pub fn main(init: std.process.Init) !void {
         for (failures.items) |msg| {
             log.err("  {s}", .{msg});
         }
-        std.process.exit(1);
+        return false;
     }
+    return true;
 }

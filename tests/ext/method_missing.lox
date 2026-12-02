@@ -1,0 +1,27 @@
+// ZigLox extension: method_missing receives Symbol directly (:name, :.prop, :call).
+class Base {
+  method_missing(sym) {
+    if (sym == :missing) return "base:missing";
+    return "base:" + sym.toString();
+  }
+}
+
+class Proxy < Base {
+  init(tag) {
+    this.tag = tag;
+  }
+  real() {
+    return "real:" + this.tag;
+  }
+  method_missing(sym) {
+    if (sym == :.prop) return "getter-hit";
+    if (sym == :call) return "call-hit";
+    return this.tag + ":" + sym.toString() + "|" + super.missing();
+  }
+}
+
+var p = Proxy("P");
+print p.real(); // expect: real:P
+print p.ghost(); // expect: P:ghost|base:missing
+print p.prop; // expect: getter-hit
+print p(); // expect: call-hit
