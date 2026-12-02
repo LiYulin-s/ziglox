@@ -9,6 +9,7 @@ const GcObject = @import("gc_object.zig").GcObject;
 pub const Value = union(enum) {
     nil,
     boolean: bool,
+    integer: i64,
     number: f64,
     symbol: u32,
     heap: *GcObject,
@@ -17,7 +18,7 @@ pub const Value = union(enum) {
         return switch (self) {
             .nil => false,
             .boolean => |b| b,
-            .number, .symbol, .heap => true,
+            .integer, .number, .symbol, .heap => true,
         };
     }
 
@@ -26,6 +27,7 @@ pub const Value = union(enum) {
         return switch (a) {
             .nil => true,
             .boolean => |v| v == b.boolean,
+            .integer => |v| v == b.integer,
             .number => |v| v == b.number,
             .symbol => |v| v == b.symbol,
             .heap => |v| blk: {
@@ -47,6 +49,7 @@ pub const RawValue = extern struct {
     pub const Kind = enum(u8) {
         nil,
         boolean,
+        integer,
         number,
         symbol,
         heap,
@@ -54,6 +57,7 @@ pub const RawValue = extern struct {
 
     pub const Data = extern union {
         boolean: bool,
+        integer: i64,
         number: f64,
         symbol: u32,
         heap: ?*GcObject,
@@ -68,6 +72,7 @@ pub const RawValue = extern struct {
         return switch (val) {
             .nil => .nil,
             .boolean => |b| .{ .kind = .boolean, .data = .{ .boolean = b } },
+            .integer => |i| .{ .kind = .integer, .data = .{ .integer = i } },
             .number => |n| .{ .kind = .number, .data = .{ .number = n } },
             .symbol => |s| .{ .kind = .symbol, .data = .{ .symbol = s } },
             .heap => |o| .{ .kind = .heap, .data = .{ .heap = o } },
@@ -78,6 +83,7 @@ pub const RawValue = extern struct {
         return switch (self.kind) {
             .nil => .nil,
             .boolean => .{ .boolean = self.data.boolean },
+            .integer => .{ .integer = self.data.integer },
             .number => .{ .number = self.data.number },
             .symbol => .{ .symbol = self.data.symbol },
             .heap => .{ .heap = self.data.heap.? },
@@ -92,11 +98,17 @@ test "RawValue keeps compact 16-byte C-ABI layout" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RawValue, "data"));
 }
 
-test "Value and RawValue round-trip all variants including exact f64 bit patterns" {
+test "Value and RawValue round-trip all variants including exact f64 and i64 bit patterns" {
     try std.testing.expectEqual(Value.nil, RawValue.fromValue(.nil).toValue());
     try std.testing.expectEqual(Value{ .boolean = false }, RawValue.fromValue(.{ .boolean = false }).toValue());
     try std.testing.expectEqual(Value{ .boolean = true }, RawValue.fromValue(.{ .boolean = true }).toValue());
     try std.testing.expectEqual(Value{ .symbol = 42 }, RawValue.fromValue(.{ .symbol = 42 }).toValue());
+
+    const ints = [_]i64{ 0, -1, 42, std.math.minInt(i64), std.math.maxInt(i64) };
+    for (ints) |n| {
+        const raw = RawValue.fromValue(.{ .integer = n });
+        try std.testing.expectEqual(n, raw.toValue().integer);
+    }
 
     const patterns = [_]u64{ @bitCast(@as(f64, -42.5)), 0x8000000000000000, 0x7ff8000000000123 };
     for (patterns) |bits| {
@@ -110,12 +122,19 @@ test "Value and RawValue round-trip all variants including exact f64 bit pattern
     try std.testing.expect(raw_heap.toValue().heap == &obj);
 }
 
-test "Value truthiness and equality handle primitives, strings, and object identity" {
+test "Value truthiness and strict equality handle primitives, strings, and object identity" {
     try std.testing.expect(!(@as(Value, .nil)).isTruthy());
     try std.testing.expect(!(Value{ .boolean = false }).isTruthy());
     try std.testing.expect((Value{ .boolean = true }).isTruthy());
+    try std.testing.expect((Value{ .integer = 0 }).isTruthy());
     try std.testing.expect((Value{ .number = 0 }).isTruthy());
     try std.testing.expect((Value{ .symbol = 0 }).isTruthy());
+
+    try std.testing.expect(Value.eql(.{ .integer = 42 }, .{ .integer = 42 }));
+    try std.testing.expect(!Value.eql(.{ .integer = 42 }, .{ .integer = 43 }));
+    try std.testing.expect(!Value.eql(.{ .integer = 1 }, .{ .number = 1.0 }));
+    try std.testing.expect(!Value.eql(.{ .number = 1.0 }, .{ .integer = 1 }));
+    try std.testing.expect(!Value.eql(.{ .integer = 0 }, .{ .number = -0.0 }));
 
     var s1_bytes = "lox".*;
     var s2_bytes = "lox".*;

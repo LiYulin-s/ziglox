@@ -181,5 +181,6 @@ fn printDiagnostic(path: []const u8, diagnostic: ?ziglox.parse.Diagnostic, fallb
             });
         },
         .invalid_assignment_target => std.debug.print("invalid assignment target\n", .{}),
+        .integer_overflow => |tok| std.debug.print("integer literal '{s}' overflows i64\n", .{tok.lexeme}),
     }
 }

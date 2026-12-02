@@ -27,6 +27,7 @@ pub inline fn classOf(env: *const Environment, val: Value) *GcObject {
     return switch (val) {
         .nil => env.builtinClass(.nil),
         .boolean => env.builtinClass(.boolean),
+        .integer => env.builtinClass(.integer),
         .number => env.builtinClass(.number),
         .symbol => env.builtinClass(.symbol),
         .heap => |o| switch (o.head.kind) {

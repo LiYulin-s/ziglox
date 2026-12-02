@@ -126,6 +126,7 @@ pub fn link(
         constants[i] = switch (c) {
             .nil => .nil,
             .boolean => |b| .{ .boolean = b },
+            .integer => |n| .{ .integer = n },
             .number => |n| .{ .number = n },
             .symbol => |sym| .{ .symbol = sym_map[sym].id },
             .string => |bytes| blk: {

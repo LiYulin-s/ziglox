@@ -1,0 +1,73 @@
+// ZigLox extension: Integer (i64) literals with i/I suffix, Numeric hierarchy,
+// wrapping two's-complement arithmetic, :mod / :floor / :toNumber, and exact cross-type ops.
+
+// 1. Literals and basic arithmetic
+print 0i; // expect: 0
+print 42i; // expect: 42
+print 100I; // expect: 100
+print -0i; // expect: 0
+print 10i + 32I; // expect: 42
+print 10i - 25i; // expect: -15
+print 6i * 7i; // expect: 42
+print 7i / 2i; // expect: 3
+print (-7i) / 2i; // expect: -3
+
+// 2. Wrapping two's-complement overflow
+var max = 9223372036854775807i;
+var min = max + 1i;
+print min; // expect: -9223372036854775808
+print min - 1i == max; // expect: true
+print -min == min; // expect: true
+print min / (-1i) == min; // expect: true
+print min.floor(-1i) == min; // expect: true
+print min.mod(-1i); // expect: 0
+
+// 3. :mod (floor modulo) and :floor (0-arg conversion and 1-arg floor div)
+print 10i.mod(3i); // expect: 1
+print (-7i).mod(3i); // expect: 2
+print 7i.mod(-3i); // expect: -2
+print (-7i).mod(-3i); // expect: -1
+print 7i.floor(2i); // expect: 3
+print (-7i).floor(2i); // expect: -4
+print 7i.floor(-2i); // expect: -4
+print (-7i).floor(-2i); // expect: 3
+print (42i).floor() == 42i; // expect: true
+print (3.7).floor() == 3i; // expect: true
+print (-1.2).floor() == -2i; // expect: true
+print (-7).floor(2); // expect: -4
+print (-7).mod(3); // expect: 2
+
+// 4. Strict typing (no implicit Integer <-> Number coercion) & explicit conversion
+print 1i == 1; // expect: false
+print 0i == -0; // expect: false
+print 1i != 1; // expect: true
+print 1i == 1i; // expect: true
+print 1i < 2i; // expect: true
+print 2i > 1i; // expect: true
+print 1i <= 1i; // expect: true
+print 1i >= 1i; // expect: true
+print 1i.toNumber() + 2.5; // expect: 3.5
+print 5i.toNumber() / 2; // expect: 2.5
+print (42i).toNumber() == 42; // expect: true
+print (42).floor() == 42i; // expect: true
+
+// 5. Numeric superclass inheritance (Number < Numeric, Integer < Numeric)
+Numeric.class_eval("twice() { return this + this; }");
+Integer.class_eval("isEven() { return this.mod(2i) == 0i; }");
+print (21).twice(); // expect: 42
+print 21i.twice(); // expect: 42
+print 10i.isEven(); // expect: true
+print 11i.isEven(); // expect: false
+
+// 6. Mutable Integer upvalues across closures
+fun makeCounter(start) {
+  var c = start;
+  fun inc(step) {
+    c = c + step;
+    return c;
+  }
+  return inc;
+}
+var counter = makeCounter(10i);
+print counter(5i); // expect: 15
+print counter(2i); // expect: 17

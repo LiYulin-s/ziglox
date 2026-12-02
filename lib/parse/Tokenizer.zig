@@ -177,8 +177,14 @@ fn number(self: *Tokenizer, start: usize, line: usize, column: usize) Token {
                         if (!std.ascii.isDigit(digit)) break;
                         _ = self.advance();
                     }
+                    return self.make(.number, start, line, column);
                 }
             }
+        } else if ((byte == 'i' or byte == 'I') and
+            (self.peekNext() == null or !isAlphanumeric(self.peekNext().?)))
+        {
+            _ = self.advance();
+            return self.make(.integer, start, line, column);
         }
     }
     return self.make(.number, start, line, column);
@@ -307,6 +313,30 @@ test "scans numbers without consuming a trailing dot" {
     const expected = [_]Token.Tag{ .number, .number, .number, .dot, .eof };
     for (expected) |tag| {
         try std.testing.expectEqual(tag, (try tokenizer.next()).tag);
+    }
+}
+
+test "scans integer literals with i/I suffix without clobbering decimals or keywords" {
+    var tokenizer: Tokenizer = .init("0i 42I 10i.mod(3i) 12.5i 7if");
+    const expected = [_]struct { tag: Token.Tag, lexeme: []const u8 }{
+        .{ .tag = .integer, .lexeme = "0i" },
+        .{ .tag = .integer, .lexeme = "42I" },
+        .{ .tag = .integer, .lexeme = "10i" },
+        .{ .tag = .dot, .lexeme = "." },
+        .{ .tag = .identifier, .lexeme = "mod" },
+        .{ .tag = .lparen, .lexeme = "(" },
+        .{ .tag = .integer, .lexeme = "3i" },
+        .{ .tag = .rparen, .lexeme = ")" },
+        .{ .tag = .number, .lexeme = "12.5" },
+        .{ .tag = .identifier, .lexeme = "i" },
+        .{ .tag = .number, .lexeme = "7" },
+        .{ .tag = .@"if", .lexeme = "if" },
+        .{ .tag = .eof, .lexeme = "" },
+    };
+    for (expected) |exp| {
+        const tok = try tokenizer.next();
+        try std.testing.expectEqual(exp.tag, tok.tag);
+        try std.testing.expectEqualStrings(exp.lexeme, tok.lexeme);
     }
 }
 

@@ -39,6 +39,7 @@ pub const Error = error{
     UndefinedVariable,
     UndefinedProperty,
     InvalidOperand,
+    DivisionByZero,
     NotCallable,
     ArityMismatch,
     SuperclassMustBeClass,

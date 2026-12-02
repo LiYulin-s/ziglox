@@ -15,6 +15,7 @@ pub const Item = union(enum) {
         found: Token,
     },
     invalid_assignment_target,
+    integer_overflow: Token,
 };
 
 /// The first error encountered while tokenizing or parsing.

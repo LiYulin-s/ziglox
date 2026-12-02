@@ -115,6 +115,13 @@ fn expectNumber(expr: *const ast.Expr) !f64 {
     };
 }
 
+fn expectInteger(expr: *const ast.Expr) !i64 {
+    return switch (try expectLiteral(expr)) {
+        .integer => |value| value,
+        else => error.ExpectedInteger,
+    };
+}
+
 fn expectString(expr: *const ast.Expr) ![]const u8 {
     return switch (try expectLiteral(expr)) {
         .string => |value| value,
@@ -616,6 +623,28 @@ test "parses a small program" {
     try std.testing.expectEqual(ast.BinaryOp.add, addition.op);
     try std.testing.expectEqualStrings("a", parsed.str(try expectVariable(addition.left)));
     try std.testing.expectEqualStrings("b", parsed.str(try expectVariable(addition.right)));
+}
+
+test "parses integer literals and reports integer overflow diagnostics" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const parsed = try parseTest(&arena, "0i; 42i; 9223372036854775807I;");
+    try std.testing.expectEqual(@as(i64, 0), try expectInteger(try expectExpression(parsed.stmts[0])));
+    try std.testing.expectEqual(@as(i64, 42), try expectInteger(try expectExpression(parsed.stmts[1])));
+    try std.testing.expectEqual(std.math.maxInt(i64), try expectInteger(try expectExpression(parsed.stmts[2])));
+
+    const allocator = arena.allocator();
+    var tokenizer: Tokenizer = .init("9223372036854775808i;");
+    const tokens = try tokenizer.tokenize(allocator);
+    var symbols = try Symbols.init(allocator);
+    var parser: Parser = .init(allocator, tokens, &symbols);
+
+    try std.testing.expectError(error.ParseError, parser.parse());
+    const diagnostic = parser.diagnostic.?;
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.position.line);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.position.column);
+    try std.testing.expectEqualStrings("9223372036854775808i", diagnostic.item.integer_overflow.lexeme);
 }
 
 test "parses symbol literals" {

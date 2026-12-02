@@ -46,7 +46,9 @@ pub const BuiltinClass = enum {
     object,
     nil,
     boolean,
+    numeric,
     number,
+    integer,
     symbol,
     string,
     class,
@@ -60,7 +62,9 @@ pub const BuiltinClass = enum {
             .object => .object,
             .nil => .nil,
             .boolean => .boolean,
+            .numeric => .numeric,
             .number => .number,
+            .integer => .integer,
             .symbol => .symbol,
             .string => .string,
             .class => .class,
@@ -253,7 +257,11 @@ fn initCoreClasses(gc: Gc) Gc.Error!std.EnumArray(BuiltinClass, *GcObject) {
         }
     }
     for (std.enums.values(BuiltinClass), 0..) |kind, i| {
-        const super: ?*GcObject = if (kind == .object) null else classes.get(.object);
+        const super: ?*GcObject = switch (kind) {
+            .object => null,
+            .number, .integer => classes.get(.numeric),
+            else => classes.get(.object),
+        };
         classes.set(kind, try allocRootedClass(gc, kind.sym(), super));
         count = i + 1;
     }
@@ -649,6 +657,11 @@ fn recordParseDiagnostic(
             try buf.appendSlice(self.gpa, tail);
         },
         .invalid_assignment_target => try buf.appendSlice(self.gpa, "invalid assignment target"),
+        .integer_overflow => |tok| {
+            const msg = try std.fmt.allocPrint(self.gpa, "integer literal '{s}' overflows i64", .{tok.lexeme});
+            defer self.gpa.free(msg);
+            try buf.appendSlice(self.gpa, msg);
+        },
     }
 
     const owned = try buf.toOwnedSlice(self.gpa);

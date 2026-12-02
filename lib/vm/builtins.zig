@@ -87,6 +87,10 @@ const object_operators = [_]NativeMethodDef{
     .{ .selector = Symbols.op(.not_equal), .func = nativeObjectNotEqual },
 };
 
+const numeric_methods = [_]NativeMethodDef{
+    .{ .selector = Symbols.wellKnown(.to_number), .func = nativeNumericToNumber },
+};
+
 const number_operators = [_]NativeMethodDef{
     .{ .selector = Symbols.op(.negate), .func = nativeNumberNegate },
     .{ .selector = Symbols.op(.add), .func = nativeNumberAdd },
@@ -97,6 +101,22 @@ const number_operators = [_]NativeMethodDef{
     .{ .selector = Symbols.op(.greater_equal), .func = nativeNumberGreaterEqual },
     .{ .selector = Symbols.op(.less), .func = nativeNumberLess },
     .{ .selector = Symbols.op(.less_equal), .func = nativeNumberLessEqual },
+    .{ .selector = Symbols.wellKnown(.mod), .func = nativeNumberMod },
+    .{ .selector = Symbols.wellKnown(.floor), .func = nativeNumberFloor },
+};
+
+const integer_operators = [_]NativeMethodDef{
+    .{ .selector = Symbols.op(.negate), .func = nativeIntegerNegate },
+    .{ .selector = Symbols.op(.add), .func = nativeIntegerAdd },
+    .{ .selector = Symbols.op(.subtract), .func = nativeIntegerSubtract },
+    .{ .selector = Symbols.op(.multiply), .func = nativeIntegerMultiply },
+    .{ .selector = Symbols.op(.divide), .func = nativeIntegerDivide },
+    .{ .selector = Symbols.op(.greater), .func = nativeIntegerGreater },
+    .{ .selector = Symbols.op(.greater_equal), .func = nativeIntegerGreaterEqual },
+    .{ .selector = Symbols.op(.less), .func = nativeIntegerLess },
+    .{ .selector = Symbols.op(.less_equal), .func = nativeIntegerLessEqual },
+    .{ .selector = Symbols.wellKnown(.mod), .func = nativeIntegerMod },
+    .{ .selector = Symbols.wellKnown(.floor), .func = nativeIntegerFloor },
 };
 
 const string_operators = [_]NativeMethodDef{
@@ -112,10 +132,13 @@ const system_methods = [_]NativeMethodDef{
     .{ .selector = Symbols.wellKnown(.clock), .func = nativeClock },
 };
 
-/// Installs core language operator and value methods on `Object`, `Number`, `String`, and `Symbol`.
+/// Installs core language operator and value methods on `Object`, `Numeric`,
+/// `Number`, `Integer`, `String`, and `Symbol`.
 pub fn installCoreOperators(env: *Environment) Gc.Error!void {
     try env.registerMethods(env.builtinClass(.object), &object_operators);
+    try env.registerMethods(env.builtinClass(.numeric), &numeric_methods);
     try env.registerMethods(env.builtinClass(.number), &number_operators);
+    try env.registerMethods(env.builtinClass(.integer), &integer_operators);
     try env.registerMethods(env.builtinClass(.string), &string_operators);
     try env.registerMethods(env.builtinClass(.symbol), &symbol_methods);
 }
@@ -136,6 +159,11 @@ pub fn formatValue(env: *Environment, value: Value) std.mem.Allocator.Error!void
     switch (value) {
         .nil => try env.output.write("nil"),
         .boolean => |b| try env.output.write(if (b) "true" else "false"),
+        .integer => |n| {
+            var buf: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
+            try env.output.write(text);
+        },
         .number => |n| {
             var buf: [64]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
@@ -183,6 +211,15 @@ fn nativeObjectNotEqual(_: *Machine, receiver: Value, args: []const Value) Error
     return .{ .boolean = !receiver.eql(args[0]) };
 }
 
+fn nativeNumericToNumber(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    if (args.len != 0) return error.ArityMismatch;
+    return switch (receiver) {
+        .number => receiver,
+        .integer => |n| .{ .number = @floatFromInt(n) },
+        else => error.InvalidOperand,
+    };
+}
+
 fn nativeNumberNegate(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 0) return error.ArityMismatch;
     return .{ .number = -receiver.number };
@@ -194,6 +231,10 @@ fn expectNumberArg(args: []const Value) Error!f64 {
         .number => |n| n,
         else => error.InvalidOperand,
     };
+}
+
+fn modFloorFloat(a: f64, b: f64) f64 {
+    return a - @floor(a / b) * b;
 }
 
 fn nativeNumberAdd(_: *Machine, receiver: Value, args: []const Value) Error!Value {
@@ -226,6 +267,100 @@ fn nativeNumberLess(_: *Machine, receiver: Value, args: []const Value) Error!Val
 
 fn nativeNumberLessEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .boolean = receiver.number <= try expectNumberArg(args) };
+}
+
+fn nativeNumberMod(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .number = modFloorFloat(receiver.number, try expectNumberArg(args)) };
+}
+
+fn nativeNumberFloor(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    switch (args.len) {
+        0 => {
+            const fl = @floor(receiver.number);
+            if (std.math.isNan(fl) or fl < -9223372036854775808.0 or fl >= 9223372036854775808.0) {
+                return error.InvalidOperand;
+            }
+            return .{ .integer = @intFromFloat(fl) };
+        },
+        1 => return .{ .number = @floor(receiver.number / try expectNumberArg(args)) },
+        else => return error.ArityMismatch,
+    }
+}
+
+fn expectIntegerArg(args: []const Value) Error!i64 {
+    if (args.len != 1) return error.ArityMismatch;
+    return switch (args[0]) {
+        .integer => |i| i,
+        else => error.InvalidOperand,
+    };
+}
+
+fn divTruncInt(a: i64, b: i64) Error!i64 {
+    if (b == 0) return error.DivisionByZero;
+    if (a == std.math.minInt(i64) and b == -1) return std.math.minInt(i64);
+    return @divTrunc(a, b);
+}
+
+fn divFloorInt(a: i64, b: i64) Error!i64 {
+    if (b == 0) return error.DivisionByZero;
+    if (a == std.math.minInt(i64) and b == -1) return std.math.minInt(i64);
+    return @divFloor(a, b);
+}
+
+fn modFloorInt(a: i64, b: i64) Error!i64 {
+    if (b == 0) return error.DivisionByZero;
+    if (a == std.math.minInt(i64) and b == -1) return 0;
+    const r = @rem(a, b);
+    return if (r != 0 and (r < 0) != (b < 0)) r + b else r;
+}
+
+fn nativeIntegerNegate(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    if (args.len != 0) return error.ArityMismatch;
+    return .{ .integer = -%receiver.integer };
+}
+
+fn nativeIntegerAdd(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .integer = receiver.integer +% try expectIntegerArg(args) };
+}
+
+fn nativeIntegerSubtract(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .integer = receiver.integer -% try expectIntegerArg(args) };
+}
+
+fn nativeIntegerMultiply(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .integer = receiver.integer *% try expectIntegerArg(args) };
+}
+
+fn nativeIntegerDivide(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .integer = try divTruncInt(receiver.integer, try expectIntegerArg(args)) };
+}
+
+fn nativeIntegerGreater(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .boolean = receiver.integer > try expectIntegerArg(args) };
+}
+
+fn nativeIntegerGreaterEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .boolean = receiver.integer >= try expectIntegerArg(args) };
+}
+
+fn nativeIntegerLess(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .boolean = receiver.integer < try expectIntegerArg(args) };
+}
+
+fn nativeIntegerLessEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .boolean = receiver.integer <= try expectIntegerArg(args) };
+}
+
+fn nativeIntegerMod(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return .{ .integer = try modFloorInt(receiver.integer, try expectIntegerArg(args)) };
+}
+
+fn nativeIntegerFloor(_: *Machine, receiver: Value, args: []const Value) Error!Value {
+    return switch (args.len) {
+        0 => receiver,
+        1 => .{ .integer = try divFloorInt(receiver.integer, try expectIntegerArg(args)) },
+        else => error.ArityMismatch,
+    };
 }
 
 fn nativeStringAdd(vm: *Machine, receiver: Value, args: []const Value) Error!Value {

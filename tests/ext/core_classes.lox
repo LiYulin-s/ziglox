@@ -2,7 +2,9 @@
 print Object; // expect: Object
 print Nil; // expect: Nil
 print Boolean; // expect: Boolean
+print Numeric; // expect: Numeric
 print Number; // expect: Number
+print Integer; // expect: Integer
 print Symbol; // expect: Symbol
 print String; // expect: String
 print Class; // expect: Class

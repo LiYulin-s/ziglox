@@ -147,6 +147,17 @@ test "vm: runtime errors report exact error variants and unwind leak-free" {
     try expectLoxError("print \"a\" + 1;", Machine.Error.InvalidOperand);
     try expectLoxError("print 1 + true;", Machine.Error.InvalidOperand);
     try expectLoxError("123();", Machine.Error.NotCallable);
+    try expectLoxError("1i / 0i;", Machine.Error.DivisionByZero);
+    try expectLoxError("1i.mod(0i);", Machine.Error.DivisionByZero);
+    try expectLoxError("1i.floor(0i);", Machine.Error.DivisionByZero);
+    try expectLoxError("(0/0).floor();", Machine.Error.InvalidOperand);
+    try expectLoxError("1i + \"x\";", Machine.Error.InvalidOperand);
+    try expectLoxError("1i + 1;", Machine.Error.InvalidOperand);
+    try expectLoxError("1 + 1i;", Machine.Error.InvalidOperand);
+    try expectLoxError("1i < 1;", Machine.Error.InvalidOperand);
+    try expectLoxError("1 < 1i;", Machine.Error.InvalidOperand);
+    try expectLoxError("1i.mod(1);", Machine.Error.InvalidOperand);
+    try expectLoxError("1i.floor(1);", Machine.Error.InvalidOperand);
     try expectLoxError("fun f(a, b) {} f(1);", Machine.Error.ArityMismatch);
     try expectLoxError("class A {} A(1);", Machine.Error.ArityMismatch);
     try expectLoxError("var x = 1; class B < x {}", Machine.Error.SuperclassMustBeClass);
@@ -158,7 +169,9 @@ test "env: core value classes are exposed in global namespace and clock/import d
         \\print Object;
         \\print Nil;
         \\print Boolean;
+        \\print Numeric;
         \\print Number;
+        \\print Integer;
         \\print Symbol;
         \\print String;
         \\print Class;
@@ -173,7 +186,9 @@ test "env: core value classes are exposed in global namespace and clock/import d
         \\Object
         \\Nil
         \\Boolean
+        \\Numeric
         \\Number
+        \\Integer
         \\Symbol
         \\String
         \\Class

@@ -498,6 +498,18 @@ fn primary(self: *Parser) Error!*const ast.Expr {
         const value = std.fmt.parseFloat(f64, token.lexeme) catch unreachable;
         return self.newExpr(.{ .literal = .{ .number = value } });
     }
+    if (self.match(&.{.integer})) {
+        const token = self.previous();
+        const digits = token.lexeme[0 .. token.lexeme.len - 1];
+        const value = std.fmt.parseInt(i64, digits, 10) catch {
+            self.diagnostic = .{
+                .position = .{ .line = token.line, .column = token.column },
+                .item = .{ .integer_overflow = token },
+            };
+            return error.ParseError;
+        };
+        return self.newExpr(.{ .literal = .{ .integer = value } });
+    }
     if (self.match(&.{.string})) {
         const token = self.previous();
         return self.newExpr(.{ .literal = .{
@@ -531,8 +543,8 @@ fn primary(self: *Parser) Error!*const ast.Expr {
     }
 
     return self.failUnexpected(&.{
-        .false,  .true,   .nil,    .this,       .super,
-        .number, .string, .symbol, .identifier, .lparen,
+        .false,  .true,    .nil,    .this,       .super,
+        .number, .integer, .string, .symbol, .identifier, .lparen,
     });
 }
 

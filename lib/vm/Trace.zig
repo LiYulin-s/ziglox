@@ -46,6 +46,7 @@ pub const ArgKind = enum(u8) {
     any,
     nil,
     boolean,
+    integer,
     number,
     symbol,
     string,
@@ -55,6 +56,7 @@ pub const ArgKind = enum(u8) {
         return switch (val) {
             .nil => .nil,
             .boolean => .boolean,
+            .integer => .integer,
             .number => .number,
             .symbol => .symbol,
             .heap => |o| switch (o.head.kind) {

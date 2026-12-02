@@ -35,6 +35,7 @@ functions: std.ArrayList(Function) = .empty,
 
 pub const Constant = union(enum) {
     number: f64,
+    integer: i64,
     /// Borrowed parser bytes; must outlive the artifact.
     string: []const u8,
     symbol: Symbol,
@@ -170,7 +171,8 @@ fn internOverload(c: *Compiler, prefix: Symbols.Prefix, base: Symbol) Error!Symb
 fn constEql(a: Constant, b: Constant) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
-        .number => |n| n == b.number,
+        .number => |n| @as(u64, @bitCast(n)) == @as(u64, @bitCast(b.number)),
+        .integer => |n| n == b.integer,
         .string => |s| std.mem.eql(u8, s, b.string),
         .symbol => |s| s == b.symbol,
         .nil => true,
@@ -486,6 +488,7 @@ fn compileExpr(c: *Compiler, f: *Scope, expr: *const ast.Expr, dst: Register) Er
     switch (expr.*) {
         .literal => |lit| try loadConstInto(c, f, dst, switch (lit) {
             .number => |n| .{ .number = n },
+            .integer => |n| .{ .integer = n },
             .string => |s| .{ .string = s },
             .symbol => |s| .{ .symbol = s },
             .boolean => |b| .{ .boolean = b },

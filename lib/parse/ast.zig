@@ -25,6 +25,7 @@ pub const Expr = union(enum) {
 
 pub const Literal = union(enum) {
     number: f64,
+    integer: i64,
     /// Unescaped contents of a string literal, without the quotes.
     string: []const u8,
     /// Interned `Symbol` ID of a `:symbol` literal.
