@@ -14,15 +14,16 @@
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
 const Symbols = @import("../Symbols.zig");
-const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const value_mod = @import("../value.zig");
 const obj = @import("object.zig");
 
 const Symbol = bytecode.Symbol;
 const Bytecode = bytecode.Bytecode;
 const Compiler = bytecode.Compiler;
-const Slot = obj.Slot;
-const RawSlot = obj.RawSlot;
+const Gc = value_mod.Gc;
+const GcObject = value_mod.GcObject;
+const Value = value_mod.Value;
+const RawValue = value_mod.RawValue;
 const Trace = @This();
 
 pub const max_chain_len: usize = 4;
@@ -50,16 +51,16 @@ pub const ArgKind = enum(u8) {
     string,
     object,
 
-    pub fn fromSlot(slot: Slot) ArgKind {
-        return switch (slot) {
+    pub fn fromValue(val: Value) ArgKind {
+        return switch (val) {
             .nil => .nil,
             .boolean => .boolean,
             .number => .number,
             .symbol => .symbol,
-            .heap => |v| switch (v.head.kind) {
+            .heap => |o| switch (o.head.kind) {
                 .string => .string,
                 .object => .object,
-                else => .object,
+                .root => unreachable,
             },
         };
     }
@@ -67,27 +68,27 @@ pub const ArgKind = enum(u8) {
 
 /// Resolved dispatch target cached inside an overload chain entry.
 pub const Target = union(enum) {
-    /// Direct type-erased pointer to `Machine.NativeFn` (zero `*Value` retention).
+    /// Direct type-erased pointer to `Machine.NativeFn` (zero `*GcObject` retention).
     native_method: *const anyopaque,
-    /// Direct class method closure (`*Value`, retained while in chain).
-    closure: *Value,
-    /// `send "call"` targeting a closure with packed `(unit_id << 32) | func_index` (no `*Value` retention).
+    /// Direct class method closure (`*GcObject`, retained while in chain).
+    closure: *GcObject,
+    /// `send "call"` targeting a closure with packed `(unit_id << 32) | func_index` (no `*GcObject` retention).
     closure_func: u64,
-    /// Bound method underlying target (`*Value` closure or native method, retained while in chain).
-    bound_target: *Value,
-    /// Class constructor call with cached optional `init` method (`*Value`, retained while in chain).
-    constructor: struct { init_method: ?*Value },
+    /// Bound method underlying target (`*GcObject` closure or native method, retained while in chain).
+    bound_target: *GcObject,
+    /// Class constructor call with cached optional `init` method (`*GcObject`, retained while in chain).
+    constructor: struct { init_method: ?*GcObject },
     /// Instance field read/write hit (profiles class for future Shapes / Hidden Classes).
     instance_field,
     /// Module global call resolved via fallback to `Environment.global_object` fields.
     env_global_field,
-    /// Getter that resolved to a class method (`*Value`, retained while in chain).
-    method_getter: *Value,
+    /// Getter that resolved to a class method (`*GcObject`, retained while in chain).
+    method_getter: *GcObject,
 };
 
 pub const OverloadEntry = struct {
     /// Guard key: receiver's `Class` (or `start_class` for `send_super`, or target method for bound calls).
-    guard_class: *Value,
+    guard_class: *GcObject,
     /// Snapshot of `Machine.class_epoch` when recorded (invalidated on `define_method`).
     class_epoch: u32,
     /// Optional arg0 guard for 1-arg built-in operators (`.any` when unused).
@@ -110,10 +111,10 @@ pub const ExitReason = enum(u32) {
 };
 
 /// Single C-ABI execution context shared across `VM -> JIT -> VM`.
-/// Every referenced value type (`RawSlot`, `Value`, `Class`, `Instance`, ...) is `extern struct`.
+/// Every referenced value type (`RawValue`, `GcObject`, `Class`, `Instance`, ...) is `extern struct`.
 pub const JitExecCtx = extern struct {
-    regs: [*]RawSlot,
-    consts: [*]const RawSlot,
+    regs: [*]RawValue,
+    consts: [*]const RawValue,
     bump_cur: ?[*]u8 = null,
     bump_end: ?[*]u8 = null,
     resume_pc: u32 = 0,
@@ -394,7 +395,7 @@ pub inline fn recordBackedge(self: *Trace, func_id: u32, target_pc: u32) void {
 pub inline fn lookup(
     self: *Trace,
     site: *CallSite,
-    guard_class: *Value,
+    guard_class: *GcObject,
     class_epoch: u32,
     arg0_kind: ArgKind,
     closure_func_opt: ?u64,
@@ -613,7 +614,7 @@ test "overload chain transitions uninit -> mono -> poly -> mega and releases GC 
     try testing.expectEqual(SiteState.uninitialized, site.state);
 
     // Create 5 distinct classes and push them through the 4-entry chain.
-    var classes: [5]*Value = undefined;
+    var classes: [5]*GcObject = undefined;
     for (&classes) |*slot| {
         slot.* = try obj.Class.alloc(g, 0, null);
     }
@@ -683,20 +684,20 @@ test "class_epoch change invalidates site chain cleanly" {
 test "GC-free JitBlock executes via single C-ABI signature without calling GC" {
     const mockJitAdd = struct {
         fn run(ctx: *JitExecCtx) callconv(.c) u32 {
-            // Compute R0 = R1 + R2 directly on `extern struct RawSlot` without touching GC.
+            // Compute R0 = R1 + R2 directly on `extern struct RawValue` without touching GC.
             const a = ctx.regs[1].data.number;
             const b = ctx.regs[2].data.number;
-            ctx.regs[0] = RawSlot.fromSlot(.{ .number = a + b });
+            ctx.regs[0] = RawValue.fromValue(.{ .number = a + b });
             ctx.resume_pc = 3;
             ctx.exit_reason = .ok;
             return @backingInt(ExitReason.ok);
         }
     }.run;
 
-    var raw_regs = [_]RawSlot{
+    var raw_regs = [_]RawValue{
         .nil,
-        RawSlot.fromSlot(.{ .number = 19.5 }),
-        RawSlot.fromSlot(.{ .number = 22.5 }),
+        RawValue.fromValue(.{ .number = 19.5 }),
+        RawValue.fromValue(.{ .number = 22.5 }),
     };
     var ctx: JitExecCtx = .{
         .regs = &raw_regs,
@@ -715,5 +716,5 @@ test "GC-free JitBlock executes via single C-ABI signature without calling GC" {
     };
     try testing.expectEqual(@as(u32, 0), block.entry(&ctx));
     try testing.expectEqual(@as(u32, 3), ctx.resume_pc);
-    try testing.expectEqual(@as(f64, 42.0), raw_regs[0].toSlot().number);
+    try testing.expectEqual(@as(f64, 42.0), raw_regs[0].toValue().number);
 }

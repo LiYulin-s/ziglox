@@ -9,8 +9,7 @@ const std = @import("std");
 const parse = @import("../parse.zig");
 const bytecode = @import("../bytecode.zig");
 const Symbols = @import("../Symbols.zig");
-const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const value_mod = @import("../value.zig");
 const Machine = @import("Machine.zig");
 const Trace = @import("Trace.zig");
 const Unit = @import("Unit.zig");
@@ -19,7 +18,9 @@ const obj = @import("object.zig");
 
 const Symbol = bytecode.Symbol;
 const Compiler = bytecode.Compiler;
-const Slot = obj.Slot;
+const Gc = value_mod.Gc;
+const GcObject = value_mod.GcObject;
+const Value = value_mod.Value;
 const Class = obj.Class;
 const Instance = obj.Instance;
 const NativeMethod = obj.NativeMethod;
@@ -31,7 +32,7 @@ pub const Output = builtins.Output;
 pub const Clock = builtins.Clock;
 
 /// Native method signature. Returned `.heap` values transfer 1 caller-owned RC reference.
-pub const NativeFn = *const fn (vm: *Machine, receiver: Slot, args: []const Slot) Machine.Error!Slot;
+pub const NativeFn = *const fn (vm: *Machine, receiver: Value, args: []const Value) Machine.Error!Value;
 
 /// Declarative method descriptor keyed by `Symbol`.
 pub const NativeMethodDef = struct {
@@ -148,7 +149,7 @@ pub const Options = struct {
 
 pub const ModuleState = union(enum) {
     loading,
-    loaded: *Value,
+    loaded: *GcObject,
 };
 
 pub const SourceError = parse.Tokenizer.Error || parse.Parser.Error || Compiler.Error || Gc.Error;
@@ -162,8 +163,8 @@ loader: Loader,
 class_epoch: u32 = 0,
 
 symbols: Symbols,
-classes: std.EnumArray(BuiltinClass, *Value),
-global_object: *Value,
+classes: std.EnumArray(BuiltinClass, *GcObject),
+global_object: *GcObject,
 
 units: std.ArrayList(*Unit) = .empty,
 modules: std.StringHashMapUnmanaged(ModuleState) = .empty,
@@ -242,8 +243,8 @@ pub fn deinit(self: *Environment) void {
     deinitCoreClasses(self.gc, &self.classes);
 }
 
-fn initCoreClasses(gc: Gc) Gc.Error!std.EnumArray(BuiltinClass, *Value) {
-    var classes: std.EnumArray(BuiltinClass, *Value) = undefined;
+fn initCoreClasses(gc: Gc) Gc.Error!std.EnumArray(BuiltinClass, *GcObject) {
+    var classes: std.EnumArray(BuiltinClass, *GcObject) = undefined;
     var count: usize = 0;
     errdefer {
         while (count > 0) {
@@ -252,14 +253,14 @@ fn initCoreClasses(gc: Gc) Gc.Error!std.EnumArray(BuiltinClass, *Value) {
         }
     }
     for (std.enums.values(BuiltinClass), 0..) |kind, i| {
-        const super: ?*Value = if (kind == .object) null else classes.get(.object);
+        const super: ?*GcObject = if (kind == .object) null else classes.get(.object);
         classes.set(kind, try allocRootedClass(gc, kind.sym(), super));
         count = i + 1;
     }
     return classes;
 }
 
-fn deinitCoreClasses(gc: Gc, classes: *std.EnumArray(BuiltinClass, *Value)) void {
+fn deinitCoreClasses(gc: Gc, classes: *std.EnumArray(BuiltinClass, *GcObject)) void {
     var i = classes.values.len;
     while (i > 0) {
         i -= 1;
@@ -267,7 +268,7 @@ fn deinitCoreClasses(gc: Gc, classes: *std.EnumArray(BuiltinClass, *Value)) void
     }
 }
 
-fn allocRootedClass(gc: Gc, cls_sym: Symbol, superclass: ?*Value) Gc.Error!*Value {
+fn allocRootedClass(gc: Gc, cls_sym: Symbol, superclass: ?*GcObject) Gc.Error!*GcObject {
     const cls = try Class.alloc(gc, cls_sym, superclass);
     errdefer gc.deref(null, cls);
     try gc.ref(gc.root, cls);
@@ -275,8 +276,8 @@ fn allocRootedClass(gc: Gc, cls_sym: Symbol, superclass: ?*Value) Gc.Error!*Valu
     return cls;
 }
 
-fn allocRootedInstance(gc: Gc, class_val: *Value) Gc.Error!*Value {
-    const inst = try Instance.alloc(gc, class_val);
+fn allocRootedInstance(gc: Gc, class_obj: *GcObject) Gc.Error!*GcObject {
+    const inst = try Instance.alloc(gc, class_obj);
     errdefer gc.deref(null, inst);
     try gc.ref(gc.root, inst);
     gc.deref(null, inst);
@@ -306,25 +307,25 @@ pub fn symbolSpelling(self: *const Environment, sym: Symbol) []const u8 {
 // Symbol-Keyed Object, Class, Module, and Global Operations
 // ============================================================================
 
-/// Returns the `*Value` handle for a core built-in `Class`.
-pub inline fn builtinClass(self: *const Environment, kind: BuiltinClass) *Value {
+/// Returns the `*GcObject` handle for a core built-in `Class`.
+pub inline fn builtinClass(self: *const Environment, kind: BuiltinClass) *GcObject {
     return self.classes.get(kind);
 }
 
-/// Registers (or replaces) a native method under `selector` on `class_val`.
-pub fn registerMethod(self: *Environment, class_val: *Value, selector: Symbol, func: NativeFn) Gc.Error!void {
-    std.debug.assert(class_val.head.kind == .object and obj.tagOf(class_val) == .class);
+/// Registers (or replaces) a native method under `selector` on `class_obj`.
+pub fn registerMethod(self: *Environment, class_obj: *GcObject, selector: Symbol, func: NativeFn) Gc.Error!void {
+    std.debug.assert(class_obj.head.kind == .object and obj.tagOf(class_obj) == .class);
     const nm = try NativeMethod.alloc(self.gc, @ptrCast(func));
     errdefer self.gc.deref(null, nm);
-    try GcTable.put(self.gc, class_val, &class_val.heapAs(Class).methods, selector, .{ .heap = nm });
+    try GcTable.put(self.gc, class_obj, &class_obj.as(Class).methods, selector, .{ .heap = nm });
     self.gc.deref(null, nm);
     self.class_epoch +%= 1;
 }
 
-/// Registers a batch of native methods on `class_val`.
-pub fn registerMethods(self: *Environment, class_val: *Value, methods: []const NativeMethodDef) Gc.Error!void {
+/// Registers a batch of native methods on `class_obj`.
+pub fn registerMethods(self: *Environment, class_obj: *GcObject, methods: []const NativeMethodDef) Gc.Error!void {
     for (methods) |m| {
-        try self.registerMethod(class_val, m.selector, m.func);
+        try self.registerMethod(class_obj, m.selector, m.func);
     }
 }
 
@@ -339,9 +340,9 @@ pub fn registerObjectMethod(self: *Environment, selector: Symbol, func: NativeFn
 pub fn createNativeClass(
     self: *Environment,
     cls_sym: Symbol,
-    superclass: ?*Value,
+    superclass: ?*GcObject,
     methods: []const NativeMethodDef,
-) Gc.Error!*Value {
+) Gc.Error!*GcObject {
     const cls = try Class.alloc(self.gc, cls_sym, superclass orelse self.builtinClass(.object));
     errdefer self.gc.deref(null, cls);
     try self.registerMethods(cls, methods);
@@ -349,13 +350,13 @@ pub fn createNativeClass(
 }
 
 /// Creates a native `Class`, binds it into global scope under `cls_sym`, and
-/// returns a borrowed `*Value` handle.
+/// returns a borrowed `*GcObject` handle.
 pub fn defineNativeClass(
     self: *Environment,
     cls_sym: Symbol,
-    superclass: ?*Value,
+    superclass: ?*GcObject,
     methods: []const NativeMethodDef,
-) Gc.Error!*Value {
+) Gc.Error!*GcObject {
     const cls = try self.createNativeClass(cls_sym, superclass, methods);
     defer self.gc.deref(null, cls);
     try self.defineGlobal(cls_sym, .{ .heap = cls });
@@ -363,12 +364,12 @@ pub fn defineNativeClass(
 }
 
 /// Creates a native singleton module (a `Class` and one `Instance` of it),
-/// binds the instance into global scope under `mod_sym`, and returns a borrowed `*Value` handle.
+/// binds the instance into global scope under `mod_sym`, and returns a borrowed `*GcObject` handle.
 pub fn defineNativeModule(
     self: *Environment,
     mod_sym: Symbol,
     methods: []const NativeMethodDef,
-) Gc.Error!*Value {
+) Gc.Error!*GcObject {
     const cls = try self.createNativeClass(mod_sym, null, methods);
     defer self.gc.deref(null, cls);
     const inst = try Instance.alloc(self.gc, cls);
@@ -378,19 +379,19 @@ pub fn defineNativeModule(
 }
 
 /// Sets a field keyed by `field` on an `Instance` object.
-pub inline fn setField(self: *Environment, inst_val: *Value, field: Symbol, value: Slot) Gc.Error!void {
-    std.debug.assert(inst_val.head.kind == .object and obj.tagOf(inst_val) == .instance);
-    try GcTable.put(self.gc, inst_val, &inst_val.heapAs(Instance).fields, field, value);
+pub inline fn setField(self: *Environment, inst_obj: *GcObject, field: Symbol, value: Value) Gc.Error!void {
+    std.debug.assert(inst_obj.head.kind == .object and obj.tagOf(inst_obj) == .instance);
+    try GcTable.put(self.gc, inst_obj, &inst_obj.as(Instance).fields, field, value);
 }
 
 /// Reads a field keyed by `field` from an `Instance` object, if set.
-pub inline fn getField(_: *const Environment, inst_val: *Value, field: Symbol) ?Slot {
-    std.debug.assert(inst_val.head.kind == .object and obj.tagOf(inst_val) == .instance);
-    return GcTable.get(inst_val.heapAs(Instance).fields, field);
+pub inline fn getField(_: *const Environment, inst_obj: *GcObject, field: Symbol) ?Value {
+    std.debug.assert(inst_obj.head.kind == .object and obj.tagOf(inst_obj) == .instance);
+    return GcTable.get(inst_obj.as(Instance).fields, field);
 }
 
 /// Defines or overwrites a field on `global_object` (visible as a global variable in Lox).
-pub inline fn defineGlobal(self: *Environment, sym: Symbol, value: Slot) Gc.Error!void {
+pub inline fn defineGlobal(self: *Environment, sym: Symbol, value: Value) Gc.Error!void {
     return self.setField(self.global_object, sym, value);
 }
 
@@ -402,13 +403,13 @@ pub fn defineGlobalNative(self: *Environment, sym: Symbol, func: NativeFn) Gc.Er
 }
 
 /// Reads a global field from `global_object`, if defined.
-pub inline fn getGlobal(self: *const Environment, sym: Symbol) ?Slot {
+pub inline fn getGlobal(self: *const Environment, sym: Symbol) ?Value {
     return self.getField(self.global_object, sym);
 }
 
-/// Formats `slot` to `self.output` using standard Lox representation.
-pub fn formatSlot(self: *Environment, slot: Slot) std.mem.Allocator.Error!void {
-    return builtins.formatSlot(self, slot);
+/// Formats `value` to `self.output` using standard Lox representation.
+pub fn formatValue(self: *Environment, value: Value) std.mem.Allocator.Error!void {
+    return builtins.formatValue(self, value);
 }
 
 /// Links a pre-compiled `Artifact` + `Symbols` into a `Unit` owned by `self`.
@@ -417,7 +418,7 @@ pub fn linkArtifact(
     artifact: *const Compiler.Artifact,
     source_symbols: *const Symbols,
     origin_path: ?[]const u8,
-    global_object: *Value,
+    global_object: *GcObject,
     trace_options: ?Trace.Options,
 ) Gc.Error!*Unit {
     const origin_dir: ?[]const u8 = if (origin_path) |p| std.Io.Dir.path.dirname(p) else null;
@@ -429,7 +430,7 @@ pub fn linkArtifactWithDir(
     artifact: *const Compiler.Artifact,
     source_symbols: *const Symbols,
     origin_dir: ?[]const u8,
-    global_object: *Value,
+    global_object: *GcObject,
     min_script_regs: usize,
     trace_options: ?Trace.Options,
 ) Gc.Error!*Unit {
@@ -456,7 +457,7 @@ pub fn compileSource(
     self: *Environment,
     source: []const u8,
     origin_path: ?[]const u8,
-    global_object: *Value,
+    global_object: *GcObject,
     trace_options: ?Trace.Options,
 ) SourceError!*Unit {
     var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -477,7 +478,7 @@ pub fn compileModuleSource(
     self: *Environment,
     source: []const u8,
     resolved_path: []const u8,
-    module_object: *Value,
+    module_object: *GcObject,
     trace_options: ?Trace.Options,
 ) Machine.Error!*Unit {
     var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -520,7 +521,7 @@ pub fn compileEvalSource(
     source: []const u8,
     label: []const u8,
     origin_dir: ?[]const u8,
-    global_object: *Value,
+    global_object: *GcObject,
     compile_opts: Compiler.CompileOptions,
     trace_options: ?Trace.Options,
 ) Machine.Error!*Unit {
@@ -583,13 +584,13 @@ pub fn beginModuleLoad(self: *Environment, canonical_path: []const u8) std.mem.A
     return true;
 }
 
-pub fn finishModuleLoad(self: *Environment, canonical_path: []const u8, mod_val: *Value) Gc.Error!void {
+pub fn finishModuleLoad(self: *Environment, canonical_path: []const u8, mod_obj: *GcObject) Gc.Error!void {
     const entry = self.modules.getPtr(canonical_path) orelse return;
-    try self.gc.ref(self.gc.root, mod_val);
+    try self.gc.ref(self.gc.root, mod_obj);
     if (entry.* == .loaded) {
         self.gc.deref(self.gc.root, entry.loaded);
     }
-    entry.* = .{ .loaded = mod_val };
+    entry.* = .{ .loaded = mod_obj };
 }
 
 pub fn abortModuleLoad(self: *Environment, canonical_path: []const u8) void {

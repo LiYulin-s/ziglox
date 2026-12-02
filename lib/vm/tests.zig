@@ -18,7 +18,7 @@ const Trace = vm_mod.Trace;
 const Loader = vm_mod.Loader;
 const Output = vm_mod.Output;
 const object = vm_mod.object;
-const Slot = vm_mod.Slot;
+const Value = vm_mod.Value;
 const testing = std.testing;
 
 fn expectLoxOutput(source: []const u8, expected: []const u8) !void {
@@ -245,7 +245,7 @@ test "trace: hook observes hot function and injects GC-free C-ABI JitBlock" {
             }
             active_runs += 1;
             const x = ctx.regs[1].data.number;
-            ctx.regs[active_ret_reg] = object.RawSlot.fromSlot(.{ .number = x + 1.0 });
+            ctx.regs[active_ret_reg] = object.RawValue.fromValue(.{ .number = x + 1.0 });
             ctx.resume_pc = active_ret_pc;
             ctx.exit_reason = .ok;
             return @backingInt(Trace.ExitReason.ok);
@@ -309,17 +309,17 @@ test "trace: hook observes hot function and injects GC-free C-ABI JitBlock" {
 
 test "env: global space is an Object instance and supports native method registration" {
     const Setup = struct {
-        fn nativeDouble(_: *Machine, receiver: Slot, args: []const Slot) Machine.Error!Slot {
+        fn nativeDouble(_: *Machine, receiver: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 0) return error.ArityMismatch;
             return .{ .number = receiver.number * 2.0 };
         }
 
-        fn nativeAddOne(_: *Machine, _: Slot, args: []const Slot) Machine.Error!Slot {
+        fn nativeAddOne(_: *Machine, _: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 1) return error.ArityMismatch;
             return .{ .number = args[0].number + 1.0 };
         }
 
-        fn nativeStringLen(_: *Machine, receiver: Slot, args: []const Slot) Machine.Error!Slot {
+        fn nativeStringLen(_: *Machine, receiver: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 0) return error.ArityMismatch;
             return .{ .number = @floatFromInt(receiver.heap.stringBytes().len) };
         }
@@ -408,11 +408,11 @@ test "env: bare Environment with native method_missing on Object receives Symbol
         var sym_get_magic: Symbols.Symbol = 0;
         var sym_set_sink: Symbols.Symbol = 0;
 
-        fn nativeMethodMissing(vm: *Machine, _: Slot, args: []const Slot) Machine.Error!Slot {
+        fn nativeMethodMissing(vm: *Machine, _: Value, args: []const Value) Machine.Error!Value {
             const sym_id = args[0].symbol;
             if (sym_id == Symbols.wellKnown(.print)) {
                 try vm.env.output.write("[mm-print] ");
-                try vm.env.formatSlot(args[1]);
+                try vm.env.formatValue(args[1]);
                 try vm.env.output.write("\n");
                 return .nil;
             }
@@ -426,7 +426,7 @@ test "env: bare Environment with native method_missing on Object receives Symbol
             }
             if (sym_id == sym_set_sink) {
                 try vm.env.output.write("[sink] ");
-                try vm.env.formatSlot(args[1]);
+                try vm.env.formatValue(args[1]);
                 try vm.env.output.write("\n");
                 return args[1];
             }
@@ -459,10 +459,10 @@ test "env: bare Environment with native method_missing on Object receives Symbol
 
 test "env: overriding Object print replaces print statement behavior" {
     const Setup = struct {
-        fn customPrint(vm: *Machine, _: Slot, args: []const Slot) Machine.Error!Slot {
+        fn customPrint(vm: *Machine, _: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 1) return error.ArityMismatch;
             try vm.env.output.write(">> ");
-            try vm.env.formatSlot(args[0]);
+            try vm.env.formatValue(args[0]);
             try vm.env.output.write("\n");
             return .nil;
         }
@@ -487,21 +487,21 @@ test "env: defineNativeClass and defineNativeModule construct native classes and
         var sym_x: Symbols.Symbol = 0;
         var sym_y: Symbols.Symbol = 0;
 
-        fn vecInit(vm: *Machine, receiver: Slot, args: []const Slot) Machine.Error!Slot {
+        fn vecInit(vm: *Machine, receiver: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 2) return error.ArityMismatch;
             try vm.env.setField(receiver.heap, sym_x, args[0]);
             try vm.env.setField(receiver.heap, sym_y, args[1]);
             return vm.retain(receiver);
         }
 
-        fn vecLen2(vm: *Machine, receiver: Slot, args: []const Slot) Machine.Error!Slot {
+        fn vecLen2(vm: *Machine, receiver: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 0) return error.ArityMismatch;
             const x = vm.env.getField(receiver.heap, sym_x).?.number;
             const y = vm.env.getField(receiver.heap, sym_y).?.number;
             return .{ .number = x * x + y * y };
         }
 
-        fn mathSquare(_: *Machine, _: Slot, args: []const Slot) Machine.Error!Slot {
+        fn mathSquare(_: *Machine, _: Value, args: []const Value) Machine.Error!Value {
             if (args.len != 1) return error.ArityMismatch;
             return .{ .number = args[0].number * args[0].number };
         }

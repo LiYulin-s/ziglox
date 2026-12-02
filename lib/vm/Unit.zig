@@ -7,17 +7,17 @@
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
 const Symbols = @import("../Symbols.zig");
-const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const value_mod = @import("../value.zig");
 const Frame = @import("Frame.zig");
 const Trace = @import("Trace.zig");
-const obj = @import("object.zig");
 
 const Symbol = bytecode.Symbol;
 const Bytecode = bytecode.Bytecode;
 const Compiler = bytecode.Compiler;
-const Slot = obj.Slot;
-const RawSlot = obj.RawSlot;
+const Gc = value_mod.Gc;
+const GcObject = value_mod.GcObject;
+const Value = value_mod.Value;
+const RawValue = value_mod.RawValue;
 
 const Unit = @This();
 
@@ -32,7 +32,7 @@ pub const Function = struct {
 id: u32,
 arena: std.heap.ArenaAllocator,
 gc: Gc,
-global_object: *Value,
+global_object: *GcObject,
 /// Directory containing this unit's source file (`null` for anonymous/CWD scripts),
 /// used as the base directory for relative `import(...)` calls inside this unit.
 source_dir: ?[]const u8,
@@ -40,8 +40,8 @@ script_code: []const Bytecode,
 script_regs: usize,
 functions: []const Function,
 sym_map: []const Symbols.ResolvedSymbol,
-constants: []Slot,
-raw_consts: []RawSlot,
+constants: []Value,
+raw_consts: []RawValue,
 materialized_consts: usize = 0,
 owned_trace: ?Trace = null,
 external_trace: ?*Trace = null,
@@ -63,7 +63,7 @@ pub fn link(
     id: u32,
     artifact: *const Compiler.Artifact,
     source_symbols: *const Symbols,
-    global_object: *Value,
+    global_object: *GcObject,
     origin_dir: ?[]const u8,
     min_script_regs: usize,
     trace_options: ?Trace.Options,
@@ -97,8 +97,8 @@ pub fn link(
         };
     }
 
-    const constants = try a.alloc(Slot, artifact.constants.len);
-    const raw_consts = try a.alloc(RawSlot, artifact.constants.len);
+    const constants = try a.alloc(Value, artifact.constants.len);
+    const raw_consts = try a.alloc(RawValue, artifact.constants.len);
 
     try gc.ref(gc.root, global_object);
 
@@ -116,8 +116,8 @@ pub fn link(
         .raw_consts = raw_consts,
     };
     errdefer {
-        for (self.constants[0..self.materialized_consts]) |slot| {
-            if (slot == .heap) gc.deref(gc.root, slot.heap);
+        for (self.constants[0..self.materialized_consts]) |val| {
+            if (val == .heap) gc.deref(gc.root, val.heap);
         }
         gc.deref(gc.root, global_object);
     }
@@ -136,7 +136,7 @@ pub fn link(
                 break :blk .{ .heap = s };
             },
         };
-        raw_consts[i] = RawSlot.fromSlot(constants[i]);
+        raw_consts[i] = RawValue.fromValue(constants[i]);
         self.materialized_consts = i + 1;
     }
 
@@ -149,8 +149,8 @@ pub fn link(
 
 pub fn deinit(self: *Unit, gpa: std.mem.Allocator) void {
     if (self.owned_trace) |*t| t.deinit();
-    for (self.constants[0..self.materialized_consts]) |slot| {
-        if (slot == .heap) self.gc.deref(self.gc.root, slot.heap);
+    for (self.constants[0..self.materialized_consts]) |val| {
+        if (val == .heap) self.gc.deref(self.gc.root, val.heap);
     }
     self.gc.deref(self.gc.root, self.global_object);
     self.arena.deinit();

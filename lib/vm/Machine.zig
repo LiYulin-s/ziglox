@@ -8,8 +8,7 @@
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
 const Symbols = @import("../Symbols.zig");
-const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const value_mod = @import("../value.zig");
 const Environment = @import("Environment.zig");
 const Frame = @import("Frame.zig");
 const Trace = @import("Trace.zig");
@@ -18,8 +17,10 @@ const dispatch = @import("dispatch.zig");
 const obj = @import("object.zig");
 
 const Compiler = bytecode.Compiler;
-const Slot = obj.Slot;
-const RawSlot = obj.RawSlot;
+const Gc = value_mod.Gc;
+const GcObject = value_mod.GcObject;
+const Value = value_mod.Value;
+const RawValue = value_mod.RawValue;
 const Closure = obj.Closure;
 const Upvalue = obj.Upvalue;
 const Class = obj.Class;
@@ -59,9 +60,9 @@ gpa: std.mem.Allocator,
 env: *Environment,
 options: Options,
 
-regs: std.ArrayList(Slot) = .empty,
+regs: std.ArrayList(Value) = .empty,
 frames: std.ArrayList(Frame) = .empty,
-open_upvalues: ?*Value = null,
+open_upvalues: ?*GcObject = null,
 
 pub fn init(gpa: std.mem.Allocator, env: *Environment, options: Options) Machine {
     return .{
@@ -77,11 +78,11 @@ pub fn deinit(self: *Machine) void {
     self.regs.deinit(self.gpa);
 }
 
-/// Retains a borrowed `.heap` slot as a caller-owned return value for a `NativeFn`
+/// Retains a borrowed `.heap` value as a caller-owned return value for a `NativeFn`
 /// (e.g. returning `receiver` from a native `init` method or cached module).
-pub fn retain(self: *Machine, slot: Slot) Gc.Error!Slot {
-    if (slot == .heap) try self.env.gc.ref(null, slot.heap);
-    return slot;
+pub fn retain(self: *Machine, val: Value) Gc.Error!Value {
+    if (val == .heap) try self.env.gc.ref(null, val.heap);
+    return val;
 }
 
 /// Compiles, links, and executes `source` in `self.env.global_object`.
@@ -156,7 +157,7 @@ fn execEntryUnit(self: *Machine, unit: *Unit, origin_path: ?[]const u8) Error!vo
 }
 
 /// Returns the active frame's `global_object` (or `env.global_object` if no frame is active).
-pub fn currentGlobalObject(self: *const Machine) *Value {
+pub fn currentGlobalObject(self: *const Machine) *GcObject {
     if (self.frames.items.len > 0) {
         return self.env.units.items[self.frames.items[self.frames.items.len - 1].unit_id].global_object;
     }
@@ -168,11 +169,11 @@ pub fn currentGlobalObject(self: *const Machine) *Value {
 pub fn evalDynamic(
     self: *Machine,
     source: []const u8,
-    receiver: Slot,
-    target_global: ?*Value,
+    receiver: Value,
+    target_global: ?*GcObject,
     mode: Compiler.Mode,
-    superclass: ?*Value,
-) Error!Slot {
+    superclass: ?*GcObject,
+) Error!Value {
     const caller_unit: ?*Unit = if (self.frames.items.len > 0)
         self.env.units.items[self.frames.items[self.frames.items.len - 1].unit_id]
     else
@@ -200,7 +201,7 @@ pub fn evalDynamic(
 
 /// Resolves, caches, compiles, and re-entrantly executes an isolated Lox module
 /// for `import(specifier)`, returning 1 caller-owned reference to its `Module` instance.
-pub fn importModule(self: *Machine, specifier: []const u8) Error!Slot {
+pub fn importModule(self: *Machine, specifier: []const u8) Error!Value {
     if (specifier.len == 0) {
         try self.env.setDiagnostic("import path must not be empty", .{});
         return error.ImportError;
@@ -289,8 +290,8 @@ pub fn importModule(self: *Machine, specifier: []const u8) Error!Slot {
 
 /// Executes `unit`'s top-level frame re-entrantly atop the current register/frame stack,
 /// binding `R0 = receiver` (and `R1 = superclass` when non-null for `class_eval`).
-/// Returned `.heap` slots transfer 1 caller-owned RC reference.
-pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Slot, superclass: ?*Value) Error!Slot {
+/// Returned `.heap` values transfer 1 caller-owned RC reference.
+pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?*GcObject) Error!Value {
     const saved_frames = self.frames.items.len;
     const saved_regs = self.regs.items.len;
     errdefer self.unwindTo(saved_frames, saved_regs);
@@ -347,11 +348,11 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Slot, superclass: ?*
             },
             .get_global => |g| {
                 const id = cur_unit.sym_map[g.name].id;
-                const inst = cur_unit.global_object.heapAs(Instance);
+                const inst = cur_unit.global_object.as(Instance);
                 if (GcTable.get(inst.fields, id)) |val| {
                     try self.writeReg(base + g.dst, val);
                 } else if (cur_unit.global_object != self.env.global_object) {
-                    if (GcTable.get(self.env.global_object.heapAs(Instance).fields, id)) |env_val| {
+                    if (GcTable.get(self.env.global_object.as(Instance).fields, id)) |env_val| {
                         try self.writeReg(base + g.dst, env_val);
                     } else {
                         try dispatch.getGlobalSlow(self, cur_unit.global_object, base + g.dst, id);
@@ -361,7 +362,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Slot, superclass: ?*
                 }
             },
             .define_global => |g| {
-                const inst = cur_unit.global_object.heapAs(Instance);
+                const inst = cur_unit.global_object.as(Instance);
                 try GcTable.put(
                     self.env.gc,
                     cur_unit.global_object,
@@ -373,7 +374,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Slot, superclass: ?*
             .set_global => |g| {
                 const id = cur_unit.sym_map[g.name].id;
                 const val = self.regs.items[base + g.src];
-                const inst = cur_unit.global_object.heapAs(Instance);
+                const inst = cur_unit.global_object.as(Instance);
                 if (GcTable.get(inst.fields, id) != null) {
                     try GcTable.put(self.env.gc, cur_unit.global_object, &inst.fields, id, val);
                 } else {
@@ -381,70 +382,70 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Slot, superclass: ?*
                 }
             },
             .get_upvalue => |u| {
-                const uv_val = Closure.upvalues(frame.closure.?)[u.index];
-                const uv = uv_val.heapAs(Upvalue);
-                const val = if (uv.is_open) self.regs.items[uv.open_slot] else uv.closed.toSlot();
+                const uv_obj = Closure.upvalues(frame.closure.?)[u.index];
+                const uv = uv_obj.as(Upvalue);
+                const val = if (uv.is_open) self.regs.items[uv.open_slot] else uv.closed.toValue();
                 try self.writeReg(base + u.dst, val);
             },
             .set_upvalue => |u| {
-                const uv_val = Closure.upvalues(frame.closure.?)[u.index];
-                const uv = uv_val.heapAs(Upvalue);
+                const uv_obj = Closure.upvalues(frame.closure.?)[u.index];
+                const uv = uv_obj.as(Upvalue);
                 const val = self.regs.items[base + u.src];
                 if (uv.is_open) {
                     try self.writeReg(uv.open_slot, val);
                 } else {
-                    const old = uv.closed.toSlot();
-                    if (val == .heap) try self.env.gc.ref(uv_val, val.heap);
-                    if (old == .heap) self.env.gc.deref(uv_val, old.heap);
-                    uv.closed = RawSlot.fromSlot(val);
+                    const old = uv.closed.toValue();
+                    if (val == .heap) try self.env.gc.ref(uv_obj, val.heap);
+                    if (old == .heap) self.env.gc.deref(uv_obj, old.heap);
+                    uv.closed = RawValue.fromValue(val);
                 }
             },
             .close_upvalues => |r| try self.closeUpvalues(base + r),
             .make_closure => |mc| {
                 const func = cur_unit.functions[mc.function];
-                const cl_val = try Closure.alloc(
+                const cl_obj = try Closure.alloc(
                     self.env.gc,
                     func.name,
                     cur_unit_id,
                     mc.function,
                     @intCast(func.upvalues.len),
                 );
-                errdefer self.env.gc.deref(null, cl_val);
+                errdefer self.env.gc.deref(null, cl_obj);
 
                 for (func.upvalues) |desc| {
-                    const uv_val = if (desc.parent_local)
+                    const uv_obj = if (desc.parent_local)
                         try self.captureUpvalue(base + desc.slot)
                     else
                         Closure.upvalues(self.frames.items[frame_idx].closure.?)[desc.slot];
-                    try Closure.pushUpvalue(self.env.gc, cl_val, uv_val);
+                    try Closure.pushUpvalue(self.env.gc, cl_obj, uv_obj);
                 }
 
-                try self.writeReg(base + mc.dst, .{ .heap = cl_val });
-                self.env.gc.deref(null, cl_val);
+                try self.writeReg(base + mc.dst, .{ .heap = cl_obj });
+                self.env.gc.deref(null, cl_obj);
             },
             .make_class => |mc| {
-                var super_val: *Value = self.env.builtinClass(.object);
+                var super_obj: *GcObject = self.env.builtinClass(.object);
                 if (mc.superclass) |sc_reg| {
-                    const sc_slot = self.regs.items[base + sc_reg];
-                    if (sc_slot != .heap or sc_slot.heap.head.kind != .object or obj.tagOf(sc_slot.heap) != .class) {
+                    const sc_val = self.regs.items[base + sc_reg];
+                    if (sc_val != .heap or sc_val.heap.head.kind != .object or obj.tagOf(sc_val.heap) != .class) {
                         return error.SuperclassMustBeClass;
                     }
-                    super_val = sc_slot.heap;
+                    super_obj = sc_val.heap;
                 }
-                const cls_val = try Class.alloc(self.env.gc, cur_unit.sym_map[mc.name].id, super_val);
-                errdefer self.env.gc.deref(null, cls_val);
-                try self.writeReg(base + mc.dst, .{ .heap = cls_val });
-                self.env.gc.deref(null, cls_val);
+                const cls_obj = try Class.alloc(self.env.gc, cur_unit.sym_map[mc.name].id, super_obj);
+                errdefer self.env.gc.deref(null, cls_obj);
+                try self.writeReg(base + mc.dst, .{ .heap = cls_obj });
+                self.env.gc.deref(null, cls_obj);
             },
             .define_method => |dm| {
-                const cls_val = self.regs.items[base + dm.class].heap;
-                const closure_slot = self.regs.items[base + dm.closure];
+                const cls_obj = self.regs.items[base + dm.class].heap;
+                const closure_val = self.regs.items[base + dm.closure];
                 try GcTable.put(
                     self.env.gc,
-                    cls_val,
-                    &cls_val.heapAs(Class).methods,
+                    cls_obj,
+                    &cls_obj.as(Class).methods,
                     cur_unit.sym_map[dm.message].bare_id,
-                    closure_slot,
+                    closure_val,
                 );
                 self.env.class_epoch +%= 1;
             },
@@ -526,7 +527,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Slot, superclass: ?*
 // Internal VM Execution Helpers (shared with `dispatch.zig`)
 // ============================================================================
 
-pub inline fn writeReg(self: *Machine, abs_idx: usize, value: Slot) Gc.Error!void {
+pub inline fn writeReg(self: *Machine, abs_idx: usize, value: Value) Gc.Error!void {
     if (value == .heap) try self.env.gc.ref(self.env.gc.root, value.heap);
     const old = self.regs.items[abs_idx];
     if (old == .heap) self.env.gc.deref(self.env.gc.root, old.heap);
@@ -555,7 +556,7 @@ pub fn tryInvokeJitBlock(
     self: *Machine,
     block: Trace.JitBlock,
     frame_idx: usize,
-    raw_consts: []const RawSlot,
+    raw_consts: []const RawValue,
 ) Error!bool {
     const frame = &self.frames.items[frame_idx];
     if (frame.reg_count > 64) return false;
@@ -564,12 +565,12 @@ pub fn tryInvokeJitBlock(
         try self.runSafepoint();
     }
 
-    var raw_regs: [64]RawSlot = undefined;
+    var raw_regs: [64]RawValue = undefined;
     const base = frame.base;
     const reg_count = frame.reg_count;
     for (0..reg_count) |i| {
         if ((block.meta.live_in_mask & (@as(u64, 1) << @intCast(i))) != 0) {
-            raw_regs[i] = RawSlot.fromSlot(self.regs.items[base + i]);
+            raw_regs[i] = RawValue.fromValue(self.regs.items[base + i]);
         } else {
             raw_regs[i] = .nil;
         }
@@ -587,7 +588,7 @@ pub fn tryInvokeJitBlock(
 
     for (0..reg_count) |i| {
         if ((block.meta.live_out_mask & (@as(u64, 1) << @intCast(i))) != 0) {
-            try self.writeReg(base + i, raw_regs[i].toSlot());
+            try self.writeReg(base + i, raw_regs[i].toValue());
         }
     }
 
@@ -598,37 +599,37 @@ pub fn tryInvokeJitBlock(
 fn popFrame(self: *Machine) void {
     const popped = self.frames.pop().?;
     const end = popped.base + popped.reg_count;
-    for (self.regs.items[popped.base..end]) |slot| {
-        if (slot == .heap) self.env.gc.deref(self.env.gc.root, slot.heap);
+    for (self.regs.items[popped.base..end]) |val| {
+        if (val == .heap) self.env.gc.deref(self.env.gc.root, val.heap);
     }
     self.regs.shrinkRetainingCapacity(popped.base);
 }
 
 fn unwindTo(self: *Machine, min_frames: usize, min_regs: usize) void {
-    while (self.open_upvalues) |uv_val| {
-        const uv = uv_val.heapAs(Upvalue);
+    while (self.open_upvalues) |uv_obj| {
+        const uv = uv_obj.as(Upvalue);
         if (uv.open_slot < min_regs) break;
         const next = uv.next_open;
         uv.next_open = null;
         uv.is_open = false;
         self.open_upvalues = next;
-        self.env.gc.deref(self.env.gc.root, uv_val);
+        self.env.gc.deref(self.env.gc.root, uv_obj);
     }
-    for (self.regs.items[min_regs..]) |slot| {
-        if (slot == .heap) self.env.gc.deref(self.env.gc.root, slot.heap);
+    for (self.regs.items[min_regs..]) |val| {
+        if (val == .heap) self.env.gc.deref(self.env.gc.root, val.heap);
     }
     self.regs.shrinkRetainingCapacity(min_regs);
     self.frames.shrinkRetainingCapacity(min_frames);
 }
 
-fn captureUpvalue(self: *Machine, stack_slot: usize) Gc.Error!*Value {
-    var prev: ?*Value = null;
+fn captureUpvalue(self: *Machine, stack_slot: usize) Gc.Error!*GcObject {
+    var prev: ?*GcObject = null;
     var cur = self.open_upvalues;
-    while (cur) |uv_val| {
-        const uv = uv_val.heapAs(Upvalue);
-        if (uv.open_slot == stack_slot) return uv_val;
+    while (cur) |uv_obj| {
+        const uv = uv_obj.as(Upvalue);
+        if (uv.open_slot == stack_slot) return uv_obj;
         if (uv.open_slot < stack_slot) break;
-        prev = uv_val;
+        prev = uv_obj;
         cur = uv.next_open;
     }
 
@@ -637,9 +638,9 @@ fn captureUpvalue(self: *Machine, stack_slot: usize) Gc.Error!*Value {
     try self.env.gc.ref(self.env.gc.root, new_uv);
     self.env.gc.deref(null, new_uv);
 
-    new_uv.heapAs(Upvalue).next_open = cur;
+    new_uv.as(Upvalue).next_open = cur;
     if (prev) |p| {
-        p.heapAs(Upvalue).next_open = new_uv;
+        p.as(Upvalue).next_open = new_uv;
     } else {
         self.open_upvalues = new_uv;
     }
@@ -647,18 +648,18 @@ fn captureUpvalue(self: *Machine, stack_slot: usize) Gc.Error!*Value {
 }
 
 fn closeUpvalues(self: *Machine, min_stack_slot: usize) Gc.Error!void {
-    while (self.open_upvalues) |uv_val| {
-        const uv = uv_val.heapAs(Upvalue);
+    while (self.open_upvalues) |uv_obj| {
+        const uv = uv_obj.as(Upvalue);
         if (uv.open_slot < min_stack_slot) break;
 
         const captured = self.regs.items[uv.open_slot];
-        if (captured == .heap) try self.env.gc.ref(uv_val, captured.heap);
-        uv.closed = RawSlot.fromSlot(captured);
+        if (captured == .heap) try self.env.gc.ref(uv_obj, captured.heap);
+        uv.closed = RawValue.fromValue(captured);
         uv.is_open = false;
 
         const next = uv.next_open;
         uv.next_open = null;
         self.open_upvalues = next;
-        self.env.gc.deref(self.env.gc.root, uv_val);
+        self.env.gc.deref(self.env.gc.root, uv_obj);
     }
 }

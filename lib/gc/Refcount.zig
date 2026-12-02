@@ -1,8 +1,8 @@
 //! Reference-counting GC backend.
 //!
-//! Uses `Value.Header.gc_word` directly as the 64-bit reference count and stores
+//! Uses `GcObject.Header.gc_word` directly as the 64-bit reference count and stores
 //! outgoing `owner -> target` edge multiplicities in a collector-owned `Node`
-//! wrapping each `Value`. When a count reaches zero, the object is evicted from
+//! wrapping each `GcObject`. When a count reaches zero, the object is evicted from
 //! `StringPool` (if `.string`) and reclaimed immediately, cascading releases to
 //! its children via a non-allocating intrusive dead-node stack.
 //!
@@ -10,19 +10,19 @@
 //! which walks the intrusive live-object list so shutdown never leaks memory.
 //!
 //! Instances must stay pinned in memory once `gc()` is called (`Gc.root` points
-//! to `self.root_node.value`).
+//! to `self.root_node.object`).
 
 const std = @import("std");
 const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const GcObject = @import("../value/gc_object.zig").GcObject;
 const StringPool = Gc.StringPool;
 const Refcount = @This();
 
 const Node = struct {
     prev: ?*Node = null,
     next: ?*Node = null,
-    edges: std.AutoHashMapUnmanaged(*Value, usize) = .empty,
-    value: Value,
+    edges: std.AutoHashMapUnmanaged(*GcObject, usize) = .empty,
+    object: GcObject,
 };
 
 const BlockLayout = struct {
@@ -33,7 +33,7 @@ const BlockLayout = struct {
 
 gpa: std.mem.Allocator,
 pool: StringPool = .{},
-root_node: Node = .{ .value = Value.initHeap(.root, 0, .@"1", null) },
+root_node: Node = .{ .object = GcObject.init(.root, 0, .@"1", null) },
 head: ?*Node = null,
 tail: ?*Node = null,
 live_objects: usize = 0,
@@ -63,7 +63,7 @@ pub fn gc(self: *Refcount) Gc {
     return .{
         .ctx = self,
         .vtable = &vtable,
-        .root = &self.root_node.value,
+        .root = &self.root_node.object,
     };
 }
 
@@ -86,8 +86,8 @@ fn from(ctx: *anyopaque) *Refcount {
     return @ptrCast(@alignCast(ctx));
 }
 
-fn nodeFromValue(value: *Value) *Node {
-    return @fieldParentPtr("value", value);
+fn nodeFromObject(obj: *GcObject) *Node {
+    return @fieldParentPtr("object", obj);
 }
 
 fn blockLayout(size: u32, alignment: std.mem.Alignment) Gc.Error!BlockLayout {
@@ -111,7 +111,7 @@ fn blockLayoutUnchecked(size: u32, alignment: std.mem.Alignment) BlockLayout {
     };
 }
 
-fn allocUnlinkedNode(self: *Refcount, kind: Value.Kind, size: usize, alignment: std.mem.Alignment) Gc.Error!*Node {
+fn allocUnlinkedNode(self: *Refcount, kind: GcObject.Kind, size: usize, alignment: std.mem.Alignment) Gc.Error!*Node {
     const len = std.math.cast(u32, size) orelse return error.OutOfMemory;
     const layout = try blockLayout(len, alignment);
     const base = self.gpa.rawAlloc(layout.total_size, layout.alloc_align, @returnAddress()) orelse
@@ -119,20 +119,20 @@ fn allocUnlinkedNode(self: *Refcount, kind: Value.Kind, size: usize, alignment: 
     const node: *Node = @ptrCast(@alignCast(base));
     const payload: ?*anyopaque = if (len == 0) null else @ptrCast(base + layout.payload_offset);
     node.* = .{
-        .value = Value.initHeap(kind, len, alignment, payload),
+        .object = GcObject.init(kind, len, alignment, payload),
     };
     return node;
 }
 
 fn destroyUnlinkedNode(self: *Refcount, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.value.head.size, node.value.head.payloadAlignment());
+    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
     node.edges.deinit(self.gpa);
     const base: [*]u8 = @ptrCast(node);
     self.gpa.rawFree(base[0..layout.total_size], layout.alloc_align, @returnAddress());
 }
 
 fn link(self: *Refcount, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.value.head.size, node.value.head.payloadAlignment());
+    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
     node.prev = self.tail;
     node.next = null;
     if (self.tail) |tail| {
@@ -146,7 +146,7 @@ fn link(self: *Refcount, node: *Node) void {
 }
 
 fn unlink(self: *Refcount, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.value.head.size, node.value.head.payloadAlignment());
+    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
     if (node.prev) |prev| {
         prev.next = node.next;
     } else {
@@ -171,8 +171,8 @@ fn reclaim(self: *Refcount, first_dead: *Node) void {
         dead_head = node.next;
         node.next = null;
 
-        if (node.value.head.kind == .string) {
-            self.pool.remove(&node.value);
+        if (node.object.head.kind == .string) {
+            self.pool.remove(&node.object);
         }
 
         var it = node.edges.iterator();
@@ -182,7 +182,7 @@ fn reclaim(self: *Refcount, first_dead: *Node) void {
             std.debug.assert(child.head.gc_word >= count);
             child.head.gc_word -= count;
             if (child.head.gc_word == 0) {
-                const child_node = nodeFromValue(child);
+                const child_node = nodeFromObject(child);
                 self.unlink(child_node);
                 child_node.next = dead_head;
                 dead_head = child_node;
@@ -193,18 +193,18 @@ fn reclaim(self: *Refcount, first_dead: *Node) void {
     }
 }
 
-fn allocImpl(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment) Gc.Error!*Value {
+fn allocImpl(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment) Gc.Error!*GcObject {
     const self = from(ctx);
     const node = try self.allocUnlinkedNode(.object, size, alignment);
-    node.value.head.gc_word = 1;
+    node.object.head.gc_word = 1;
     self.link(node);
-    return &node.value;
+    return &node.object;
 }
 
-fn refImpl(ctx: *anyopaque, owner: ?*Value, target: *Value) Gc.Error!void {
+fn refImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) Gc.Error!void {
     const self = from(ctx);
     if (owner) |o| {
-        const owner_node = nodeFromValue(o);
+        const owner_node = nodeFromObject(o);
         const entry = try owner_node.edges.getOrPut(self.gpa, target);
         if (entry.found_existing) {
             entry.value_ptr.* += 1;
@@ -215,10 +215,10 @@ fn refImpl(ctx: *anyopaque, owner: ?*Value, target: *Value) Gc.Error!void {
     target.head.gc_word += 1;
 }
 
-fn derefImpl(ctx: *anyopaque, owner: ?*Value, target: *Value) void {
+fn derefImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) void {
     const self = from(ctx);
     if (owner) |o| {
-        const owner_node = nodeFromValue(o);
+        const owner_node = nodeFromObject(o);
         const entry = owner_node.edges.getEntry(target).?;
         if (entry.value_ptr.* > 1) {
             entry.value_ptr.* -= 1;
@@ -229,7 +229,7 @@ fn derefImpl(ctx: *anyopaque, owner: ?*Value, target: *Value) void {
     std.debug.assert(target.head.gc_word > 0);
     target.head.gc_word -= 1;
     if (target.head.gc_word == 0) {
-        self.reclaim(nodeFromValue(target));
+        self.reclaim(nodeFromObject(target));
     }
 }
 
@@ -245,22 +245,22 @@ fn leaveSafepoint(ctx: *anyopaque) void {
     self.safepoint_depth -= 1;
 }
 
-fn copyImpl(ctx: *anyopaque, src: *Value) Gc.Error!*Value {
+fn copyImpl(ctx: *anyopaque, src: *GcObject) Gc.Error!*GcObject {
     const self = from(ctx);
     const node = try self.allocUnlinkedNode(src.head.kind, src.head.size, src.head.payloadAlignment());
-    @memcpy(node.value.heapBytes(), src.heapBytes());
-    node.value.head.gc_word = 1;
+    @memcpy(node.object.bytes(), src.bytes());
+    node.object.head.gc_word = 1;
     self.link(node);
-    return &node.value;
+    return &node.object;
 }
 
 fn collectImpl(_: *anyopaque) Gc.Error!void {}
 
-fn lookupStringImpl(ctx: *anyopaque, bytes: []const u8) ?*Value {
+fn lookupStringImpl(ctx: *anyopaque, bytes: []const u8) ?*GcObject {
     return from(ctx).pool.lookup(bytes);
 }
 
-fn internStringImpl(ctx: *anyopaque, bytes: []const u8) Gc.Error!*Value {
+fn internStringImpl(ctx: *anyopaque, bytes: []const u8) Gc.Error!*GcObject {
     const self = from(ctx);
     if (self.pool.lookup(bytes)) |existing| {
         existing.head.gc_word += 1;
@@ -268,12 +268,12 @@ fn internStringImpl(ctx: *anyopaque, bytes: []const u8) Gc.Error!*Value {
     }
     const node = try self.allocUnlinkedNode(.string, bytes.len, .@"1");
     errdefer self.destroyUnlinkedNode(node);
-    @memcpy(node.value.heapBytes(), bytes);
-    const canonical = try self.pool.intern(self.gpa, &node.value);
-    std.debug.assert(canonical == &node.value);
-    node.value.head.gc_word = 1;
+    @memcpy(node.object.bytes(), bytes);
+    const canonical = try self.pool.intern(self.gpa, &node.object);
+    std.debug.assert(canonical == &node.object);
+    node.object.head.gc_word = 1;
     self.link(node);
-    return &node.value;
+    return &node.object;
 }
 
 const testing = std.testing;
@@ -284,7 +284,7 @@ test "alloc, aligned create, zero-size objects, and immediate reclamation" {
     const g = rc.gc();
 
     const empty = try g.alloc(0, .@"1");
-    try testing.expectEqual(@as(?*anyopaque, null), empty.heapData());
+    try testing.expectEqual(@as(?*anyopaque, null), empty.data());
     try testing.expectEqual(@as(u64, 1), empty.head.gc_word);
     try testing.expectEqual(@as(usize, 1), rc.live_objects);
     g.deref(null, empty);
@@ -294,9 +294,9 @@ test "alloc, aligned create, zero-size objects, and immediate reclamation" {
     const Vec4 = struct { x: u128, y: u128 };
     const aligned = try g.create(Vec4);
     try testing.expectEqual(std.mem.Alignment.of(Vec4), aligned.head.payloadAlignment());
-    aligned.heapAs(Vec4).* = .{ .x = 123, .y = 456 };
-    try testing.expectEqual(@as(u128, 123), aligned.heapAs(Vec4).x);
-    try testing.expectEqual(@as(u128, 456), aligned.heapAs(Vec4).y);
+    aligned.as(Vec4).* = .{ .x = 123, .y = 456 };
+    try testing.expectEqual(@as(u128, 123), aligned.as(Vec4).x);
+    try testing.expectEqual(@as(u128, 456), aligned.as(Vec4).y);
     g.deref(null, aligned);
     try testing.expectEqual(@as(usize, 0), rc.live_objects);
 }
@@ -399,12 +399,12 @@ test "copy clones payload bytes without copying outgoing edges" {
 
     const child = try g.alloc(4, .@"4");
     const src = try g.alloc(4, .@"4");
-    @memcpy(src.heapBytes(), "abcd");
+    @memcpy(src.bytes(), "abcd");
     try g.ref(src, child);
     g.deref(null, child);
 
     const dst = try g.copy(src);
-    try testing.expectEqualStrings("abcd", dst.heapBytes());
+    try testing.expectEqualStrings("abcd", dst.bytes());
     try testing.expectEqual(@as(u64, 1), child.head.gc_word);
 
     // Dropping `src` reclaims `child` because `dst` did not inherit the `src -> child` edge.

@@ -5,16 +5,11 @@ pub const Tracing = @import("gc/Tracing.zig");
 
 const std = @import("std");
 const Gc = @import("value/Gc.zig");
-const Value = @import("value/Value.zig");
 
 fn runSharedGcScenario(g: Gc) !void {
-    var immediate = Value.number(42.5);
-    try g.ref(g.root, &immediate);
-    g.deref(g.root, &immediate);
-
     const Payload = struct { tag: u32, payload: u64 };
     const parent = try g.create(Payload);
-    parent.heapAs(Payload).* = .{ .tag = 7, .payload = 99 };
+    parent.as(Payload).* = .{ .tag = 7, .payload = 99 };
     try g.ref(g.root, parent);
     g.deref(null, parent);
 
@@ -27,8 +22,8 @@ fn runSharedGcScenario(g: Gc) !void {
 
     const cloned = try g.copy(parent);
     try std.testing.expect(cloned != parent);
-    try std.testing.expectEqual(@as(u32, 7), cloned.heapAs(Payload).tag);
-    try std.testing.expectEqual(@as(u64, 99), cloned.heapAs(Payload).payload);
+    try std.testing.expectEqual(@as(u32, 7), cloned.as(Payload).tag);
+    try std.testing.expectEqual(@as(u64, 99), cloned.as(Payload).payload);
     try g.ref(g.root, cloned);
     g.deref(null, cloned);
 

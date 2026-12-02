@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
-const Value = @import("../value/Value.zig");
+const GcObject = @import("../value.zig").GcObject;
 
 const Bytecode = bytecode.Bytecode;
 const Frame = @This();
@@ -20,7 +20,7 @@ base: usize,
 /// Number of register slots reserved for this frame.
 reg_count: usize,
 /// Executing closure (`null` for the top-level script frame).
-closure: ?*Value = null,
+closure: ?*GcObject = null,
 /// Absolute register index in the caller where `ret` stores its result (`null` for script frame).
 return_dst: ?usize = null,
 

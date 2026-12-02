@@ -1,4 +1,4 @@
-//! Runtime VM values and GC-managed heap object layouts.
+//! GC-managed VM heap object layouts.
 //!
 //! Every `.object` value allocated by the VM starts with `tag: Tag` at byte
 //! offset 0 (enforced by `extern struct` layouts). All dynamic storage —
@@ -7,81 +7,13 @@
 
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
-const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const value_mod = @import("../value.zig");
+const Gc = value_mod.Gc;
 
 pub const Symbol = bytecode.Symbol;
-
-/// Ergonomic register/variable slot value.
-pub const Slot = union(enum) {
-    nil,
-    boolean: bool,
-    number: f64,
-    symbol: u32,
-    heap: *Value,
-
-    pub fn isTruthy(self: Slot) bool {
-        return switch (self) {
-            .nil => false,
-            .boolean => |b| b,
-            .number, .symbol, .heap => true,
-        };
-    }
-
-    pub fn eql(a: Slot, b: Slot) bool {
-        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-        return switch (a) {
-            .nil => true,
-            .boolean => |v| v == b.boolean,
-            .number => |v| v == b.number,
-            .symbol => |v| v == b.symbol,
-            .heap => |v| blk: {
-                const other = b.heap;
-                if (v == other) break :blk true;
-                if (v.head.kind == .string and other.head.kind == .string) {
-                    break :blk std.mem.eql(u8, v.stringBytes(), other.stringBytes());
-                }
-                break :blk false;
-            },
-        };
-    }
-};
-
-/// ABI-stable slot representation for embedding inside `extern struct` heap objects.
-pub const RawSlot = extern struct {
-    pub const Kind = enum(u8) {
-        nil,
-        boolean,
-        number,
-        symbol,
-        heap,
-    };
-
-    kind: Kind = .nil,
-    data: Value.Data = .{ .number = 0 },
-
-    pub const nil: RawSlot = .{};
-
-    pub fn fromSlot(slot: Slot) RawSlot {
-        return switch (slot) {
-            .nil => .nil,
-            .boolean => |b| .{ .kind = .boolean, .data = .{ .boolean = b } },
-            .number => |n| .{ .kind = .number, .data = .{ .number = n } },
-            .symbol => |s| .{ .kind = .symbol, .data = .{ .symbol = s } },
-            .heap => |v| .{ .kind = .heap, .data = .{ .heap = v } },
-        };
-    }
-
-    pub fn toSlot(self: RawSlot) Slot {
-        return switch (self.kind) {
-            .nil => .nil,
-            .boolean => .{ .boolean = self.data.boolean },
-            .number => .{ .number = self.data.number },
-            .symbol => .{ .symbol = self.data.symbol },
-            .heap => .{ .heap = @ptrCast(@alignCast(self.data.heap.?)) },
-        };
-    }
-};
+pub const GcObject = value_mod.GcObject;
+pub const Value = value_mod.Value;
+pub const RawValue = value_mod.RawValue;
 
 /// Discriminator stored at byte offset 0 of every VM-managed `.object` payload.
 pub const Tag = enum(u8) {
@@ -94,12 +26,12 @@ pub const Tag = enum(u8) {
     table,
 };
 
-pub fn tagOf(val: *const Value) Tag {
-    std.debug.assert(val.head.kind == .object);
-    return @as(*const Tag, @ptrCast(@alignCast(val.heapData().?))).*;
+pub fn tagOf(obj: *const GcObject) Tag {
+    std.debug.assert(obj.head.kind == .object);
+    return @as(*const Tag, @ptrCast(@alignCast(obj.data().?))).*;
 }
 
-/// Function closure with an inline trailing `[upvalue_count]*Value` array.
+/// Function closure with an inline trailing `[upvalue_count]*GcObject` array.
 pub const Closure = extern struct {
     tag: Tag = .closure,
     unit_id: u32,
@@ -107,40 +39,40 @@ pub const Closure = extern struct {
     upvalue_count: u32,
     name: Symbol,
 
-    pub const trailing_offset: usize = std.mem.alignForward(usize, @sizeOf(Closure), @alignOf(*Value));
-    pub const alloc_align: std.mem.Alignment = std.mem.Alignment.of(Closure).max(.of(*Value));
+    pub const trailing_offset: usize = std.mem.alignForward(usize, @sizeOf(Closure), @alignOf(*GcObject));
+    pub const alloc_align: std.mem.Alignment = std.mem.Alignment.of(Closure).max(.of(*GcObject));
 
-    pub fn alloc(gc: Gc, name: Symbol, unit_id: u32, func_index: u32, upvalue_count: u32) Gc.Error!*Value {
-        const bytes = trailing_offset + @as(usize, upvalue_count) * @sizeOf(*Value);
-        const val = try gc.alloc(bytes, alloc_align);
-        const hdr = val.heapAs(Closure);
+    pub fn alloc(gc: Gc, name: Symbol, unit_id: u32, func_index: u32, upvalue_count: u32) Gc.Error!*GcObject {
+        const bytes = trailing_offset + @as(usize, upvalue_count) * @sizeOf(*GcObject);
+        const obj = try gc.alloc(bytes, alloc_align);
+        const hdr = obj.as(Closure);
         hdr.* = .{
             .unit_id = unit_id,
             .func_index = func_index,
             .upvalue_count = 0, // Incremented as each upvalue is attached for OOM safety.
             .name = name,
         };
-        return val;
+        return obj;
     }
 
-    pub fn upvalues(val: *const Value) []*Value {
-        std.debug.assert(tagOf(val) == .closure);
-        const hdr = val.heapAs(Closure);
+    pub fn upvalues(obj: *const GcObject) []*GcObject {
+        std.debug.assert(tagOf(obj) == .closure);
+        const hdr = obj.as(Closure);
         if (hdr.upvalue_count == 0) return &.{};
-        const base: [*]u8 = @ptrCast(val.heapData().?);
-        const ptr: [*]*Value = @ptrCast(@alignCast(base + trailing_offset));
+        const base: [*]u8 = @ptrCast(obj.data().?);
+        const ptr: [*]*GcObject = @ptrCast(@alignCast(base + trailing_offset));
         return ptr[0..hdr.upvalue_count];
     }
 
     /// Appends one captured upvalue to the closure's trailing array and registers
     /// the GC edge `closure -> upvalue`.
-    pub fn pushUpvalue(gc: Gc, closure_val: *Value, uv_val: *Value) Gc.Error!void {
-        std.debug.assert(tagOf(closure_val) == .closure);
-        try gc.ref(closure_val, uv_val);
-        const hdr = closure_val.heapAs(Closure);
-        const base: [*]u8 = @ptrCast(closure_val.heapData().?);
-        const ptr: [*]*Value = @ptrCast(@alignCast(base + trailing_offset));
-        ptr[hdr.upvalue_count] = uv_val;
+    pub fn pushUpvalue(gc: Gc, closure_obj: *GcObject, uv_obj: *GcObject) Gc.Error!void {
+        std.debug.assert(tagOf(closure_obj) == .closure);
+        try gc.ref(closure_obj, uv_obj);
+        const hdr = closure_obj.as(Closure);
+        const base: [*]u8 = @ptrCast(closure_obj.data().?);
+        const ptr: [*]*GcObject = @ptrCast(@alignCast(base + trailing_offset));
+        ptr[hdr.upvalue_count] = uv_obj;
         hdr.upvalue_count += 1;
     }
 };
@@ -151,16 +83,16 @@ pub const Upvalue = extern struct {
     tag: Tag = .upvalue,
     is_open: bool = true,
     open_slot: usize = 0,
-    closed: RawSlot = .nil,
-    next_open: ?*Value = null,
+    closed: RawValue = .nil,
+    next_open: ?*GcObject = null,
 
-    pub fn allocOpen(gc: Gc, stack_slot: usize) Gc.Error!*Value {
-        const val = try gc.create(Upvalue);
-        val.heapAs(Upvalue).* = .{
+    pub fn allocOpen(gc: Gc, stack_slot: usize) Gc.Error!*GcObject {
+        const obj = try gc.create(Upvalue);
+        obj.as(Upvalue).* = .{
             .is_open = true,
             .open_slot = stack_slot,
         };
-        return val;
+        return obj;
     }
 };
 
@@ -168,31 +100,31 @@ pub const Upvalue = extern struct {
 pub const Class = extern struct {
     tag: Tag = .class,
     name: Symbol,
-    superclass: ?*Value = null,
-    methods: ?*Value = null,
+    superclass: ?*GcObject = null,
+    methods: ?*GcObject = null,
 
-    pub fn alloc(gc: Gc, name: Symbol, superclass: ?*Value) Gc.Error!*Value {
-        const val = try gc.create(Class);
-        errdefer gc.deref(null, val);
-        val.heapAs(Class).* = .{
+    pub fn alloc(gc: Gc, name: Symbol, superclass: ?*GcObject) Gc.Error!*GcObject {
+        const obj = try gc.create(Class);
+        errdefer gc.deref(null, obj);
+        obj.as(Class).* = .{
             .name = name,
             .superclass = null,
             .methods = null,
         };
         if (superclass) |sc| {
-            try gc.ref(val, sc);
-            val.heapAs(Class).superclass = sc;
+            try gc.ref(obj, sc);
+            obj.as(Class).superclass = sc;
         }
-        return val;
+        return obj;
     }
 
     /// Walks the class and its superclass chain to resolve `message`.
-    pub fn lookupMethod(start_class: *Value, message: Symbol) ?*Value {
-        var cur: ?*Value = start_class;
-        while (cur) |cls_val| {
-            const cls = cls_val.heapAs(Class);
-            if (GcTable.get(cls.methods, message)) |slot| {
-                return slot.heap;
+    pub fn lookupMethod(start_class: *GcObject, message: Symbol) ?*GcObject {
+        var cur: ?*GcObject = start_class;
+        while (cur) |cls_obj| {
+            const cls = cls_obj.as(Class);
+            if (GcTable.get(cls.methods, message)) |val| {
+                return val.heap;
             }
             cur = cls.superclass;
         }
@@ -203,64 +135,64 @@ pub const Class = extern struct {
 /// Instance of a `Class` (including built-in modules like `System`).
 pub const Instance = extern struct {
     tag: Tag = .instance,
-    class: *Value,
-    fields: ?*Value = null,
+    class: *GcObject,
+    fields: ?*GcObject = null,
 
-    pub fn alloc(gc: Gc, class_val: *Value) Gc.Error!*Value {
-        const val = try gc.create(Instance);
-        errdefer gc.deref(null, val);
-        val.heapAs(Instance).* = .{
-            .class = class_val,
+    pub fn alloc(gc: Gc, class_obj: *GcObject) Gc.Error!*GcObject {
+        const obj = try gc.create(Instance);
+        errdefer gc.deref(null, obj);
+        obj.as(Instance).* = .{
+            .class = class_obj,
             .fields = null,
         };
-        try gc.ref(val, class_val);
-        return val;
+        try gc.ref(obj, class_obj);
+        return obj;
     }
 };
 
 /// Method bound to a specific receiver (`obj.method` or `System.print`).
 pub const BoundMethod = extern struct {
     tag: Tag = .bound_method,
-    receiver: RawSlot,
-    method: *Value,
+    receiver: RawValue,
+    method: *GcObject,
 
-    pub fn alloc(gc: Gc, receiver: Slot, method: *Value) Gc.Error!*Value {
-        const val = try gc.create(BoundMethod);
-        errdefer gc.deref(null, val);
-        val.heapAs(BoundMethod).* = .{
-            .receiver = RawSlot.fromSlot(receiver),
+    pub fn alloc(gc: Gc, receiver: Value, method: *GcObject) Gc.Error!*GcObject {
+        const obj = try gc.create(BoundMethod);
+        errdefer gc.deref(null, obj);
+        obj.as(BoundMethod).* = .{
+            .receiver = RawValue.fromValue(receiver),
             .method = method,
         };
-        if (receiver == .heap) try gc.ref(val, receiver.heap);
-        try gc.ref(val, method);
-        return val;
+        if (receiver == .heap) try gc.ref(obj, receiver.heap);
+        try gc.ref(obj, method);
+        return obj;
     }
 };
 
 /// Type-erased native method pointer stored in `NativeMethod`.
-/// Concrete signature is owned by `Machine`: `fn (*Machine, Slot, []const Slot) Error!Slot`.
+/// Concrete signature is owned by `Machine`: `fn (*Machine, Value, []const Value) Error!Value`.
 pub const NativeMethod = extern struct {
     tag: Tag = .native_method,
     func: *const anyopaque,
 
-    pub fn alloc(gc: Gc, func: *const anyopaque) Gc.Error!*Value {
-        const val = try gc.create(NativeMethod);
-        val.heapAs(NativeMethod).* = .{ .func = func };
-        return val;
+    pub fn alloc(gc: Gc, func: *const anyopaque) Gc.Error!*GcObject {
+        const obj = try gc.create(NativeMethod);
+        obj.as(NativeMethod).* = .{ .func = func };
+        return obj;
     }
 };
 
-/// Open-addressing linear-probing hash table (`Symbol -> Slot`) stored inside a
+/// Open-addressing linear-probing hash table (`Symbol -> Value`) stored inside a
 /// single GC `.object` allocation.
 ///
 /// Strong GC edges to `.heap` entry values are owned directly by the enclosing
 /// object (`owner`, e.g. `Class` or `Instance`), so table growth simply copies
-/// raw slots without churning GC edges and remains atomic on OOM.
+/// raw values without churning GC edges and remains atomic on OOM.
 pub const GcTable = extern struct {
     pub const Entry = extern struct {
         occupied: bool = false,
         key: Symbol = 0,
-        value: RawSlot = .nil,
+        value: RawValue = .nil,
     };
 
     tag: Tag = .table,
@@ -270,23 +202,23 @@ pub const GcTable = extern struct {
     pub const entries_offset: usize = std.mem.alignForward(usize, @sizeOf(GcTable), @alignOf(Entry));
     pub const alloc_align: std.mem.Alignment = std.mem.Alignment.of(GcTable).max(.of(Entry));
 
-    fn allocBacking(gc: Gc, capacity: u32) Gc.Error!*Value {
+    fn allocBacking(gc: Gc, capacity: u32) Gc.Error!*GcObject {
         std.debug.assert(capacity > 0 and std.math.isPowerOfTwo(capacity));
         const bytes = entries_offset + @as(usize, capacity) * @sizeOf(Entry);
-        const val = try gc.alloc(bytes, alloc_align);
-        val.heapAs(GcTable).* = .{
+        const obj = try gc.alloc(bytes, alloc_align);
+        obj.as(GcTable).* = .{
             .count = 0,
             .capacity = capacity,
         };
-        for (entriesSlice(val)) |*e| e.* = .{};
-        return val;
+        for (entriesSlice(obj)) |*e| e.* = .{};
+        return obj;
     }
 
-    fn entriesSlice(table_val: *const Value) []Entry {
-        std.debug.assert(tagOf(table_val) == .table);
-        const hdr = table_val.heapAs(GcTable);
+    fn entriesSlice(table_obj: *const GcObject) []Entry {
+        std.debug.assert(tagOf(table_obj) == .table);
+        const hdr = table_obj.as(GcTable);
         if (hdr.capacity == 0) return &.{};
-        const base: [*]u8 = @ptrCast(table_val.heapData().?);
+        const base: [*]u8 = @ptrCast(table_obj.data().?);
         const ptr: [*]Entry = @ptrCast(@alignCast(base + entries_offset));
         return ptr[0..hdr.capacity];
     }
@@ -305,24 +237,24 @@ pub const GcTable = extern struct {
         }
     }
 
-    pub fn get(table_opt: ?*Value, key: Symbol) ?Slot {
-        const table_val = table_opt orelse return null;
-        const entries = entriesSlice(table_val);
+    pub fn get(table_opt: ?*GcObject, key: Symbol) ?Value {
+        const table_obj = table_opt orelse return null;
+        const entries = entriesSlice(table_obj);
         if (entries.len == 0) return null;
         const entry = findSlot(entries, key);
         if (!entry.occupied) return null;
-        return entry.value.toSlot();
+        return entry.value.toValue();
     }
 
-    pub fn put(gc: Gc, owner: *Value, table_slot: *?*Value, key: Symbol, value: Slot) Gc.Error!void {
+    pub fn put(gc: Gc, owner: *GcObject, table_slot: *?*GcObject, key: Symbol, value: Value) Gc.Error!void {
         // Ensure capacity (load factor <= 0.75) BEFORE mutating entry edges.
         const need_grow = if (table_slot.*) |tv| blk: {
-            const hdr = tv.heapAs(GcTable);
+            const hdr = tv.as(GcTable);
             break :blk (hdr.count + 1) * 4 > hdr.capacity * 3;
         } else true;
 
         if (need_grow) {
-            const new_cap: u32 = if (table_slot.*) |tv| tv.heapAs(GcTable).capacity * 2 else 8;
+            const new_cap: u32 = if (table_slot.*) |tv| tv.as(GcTable).capacity * 2 else 8;
             const new_table = try allocBacking(gc, new_cap);
             errdefer gc.deref(null, new_table);
 
@@ -335,7 +267,7 @@ pub const GcTable = extern struct {
                     dst.* = entry;
                     copied += 1;
                 }
-                new_table.heapAs(GcTable).count = copied;
+                new_table.as(GcTable).count = copied;
             }
 
             try gc.ref(owner, new_table);
@@ -346,21 +278,21 @@ pub const GcTable = extern struct {
             table_slot.* = new_table;
         }
 
-        const table_val = table_slot.*.?;
-        const entry = findSlot(entriesSlice(table_val), key);
-        const old_val: ?Slot = if (entry.occupied) entry.value.toSlot() else null;
+        const table_obj = table_slot.*.?;
+        const entry = findSlot(entriesSlice(table_obj), key);
+        const old_val: ?Value = if (entry.occupied) entry.value.toValue() else null;
 
         // Retain new value before releasing old value so self-overwrite stays safe under RC.
         if (value == .heap) try gc.ref(owner, value.heap);
         if (old_val) |ov| {
             if (ov == .heap) gc.deref(owner, ov.heap);
         } else {
-            table_val.heapAs(GcTable).count += 1;
+            table_obj.as(GcTable).count += 1;
         }
 
         entry.occupied = true;
         entry.key = key;
-        entry.value = RawSlot.fromSlot(value);
+        entry.value = RawValue.fromValue(value);
     }
 };
 
@@ -395,16 +327,16 @@ test "GcTable grows, updates, overwrites, and releases owned values cleanly on b
                 var buf: [16]u8 = undefined;
                 const text = std.fmt.bufPrint(&buf, "v{d}", .{i}) catch unreachable;
                 const s = try gc.internString(text);
-                try GcTable.put(gc, inst, &inst.heapAs(Instance).fields, sym, .{ .heap = s });
+                try GcTable.put(gc, inst, &inst.as(Instance).fields, sym, .{ .heap = s });
                 gc.deref(null, s);
             }
 
             // Overwrite existing entry with same value (self-overwrite) and new value.
-            const s0 = GcTable.get(inst.heapAs(Instance).fields, 0).?;
-            try GcTable.put(gc, inst, &inst.heapAs(Instance).fields, 0, s0);
-            try GcTable.put(gc, inst, &inst.heapAs(Instance).fields, 0, .{ .number = 99 });
-            try testing.expectEqual(@as(f64, 99), GcTable.get(inst.heapAs(Instance).fields, 0).?.number);
-            try testing.expectEqualStrings("v31", GcTable.get(inst.heapAs(Instance).fields, 31).?.heap.stringBytes());
+            const s0 = GcTable.get(inst.as(Instance).fields, 0).?;
+            try GcTable.put(gc, inst, &inst.as(Instance).fields, 0, s0);
+            try GcTable.put(gc, inst, &inst.as(Instance).fields, 0, .{ .number = 99 });
+            try testing.expectEqual(@as(f64, 99), GcTable.get(inst.as(Instance).fields, 0).?.number);
+            try testing.expectEqualStrings("v31", GcTable.get(inst.as(Instance).fields, 31).?.heap.stringBytes());
 
             gc.deref(gc.root, inst);
             gc.deref(gc.root, cls);
@@ -441,7 +373,7 @@ test "Closure handles both zero and multiple aligned upvalues" {
     gc.deref(null, uv0);
     gc.deref(null, uv1);
 
-    try testing.expectEqual(@as(u32, 2), cl.heapAs(Closure).unit_id);
+    try testing.expectEqual(@as(u32, 2), cl.as(Closure).unit_id);
 
     const uvs = Closure.upvalues(cl);
     try testing.expectEqual(@as(usize, 2), uvs.len);

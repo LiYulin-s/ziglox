@@ -1,16 +1,18 @@
-//! Host I/O adapters (`Output`, `Clock`), slot formatting, and built-in
+//! Host I/O adapters (`Output`, `Clock`), value formatting, and built-in
 //! Smalltalk-style native methods and global functions (`print`, `clock`,
 //! `import`, `System`) installed into an `Environment` via compile-time `Symbol`s.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Symbols = @import("../Symbols.zig");
-const Gc = @import("../value/Gc.zig");
+const value_mod = @import("../value.zig");
 const Environment = @import("Environment.zig");
 const Machine = @import("Machine.zig");
 const obj = @import("object.zig");
 
-const Slot = obj.Slot;
+const Gc = value_mod.Gc;
+const GcObject = value_mod.GcObject;
+const Value = value_mod.Value;
 const Class = obj.Class;
 const Instance = obj.Instance;
 const Closure = obj.Closure;
@@ -130,8 +132,8 @@ pub fn installStdlib(env: *Environment) Gc.Error!void {
     _ = try env.defineNativeModule(Symbols.wellKnown(.system), &system_methods);
 }
 
-pub fn formatSlot(env: *Environment, slot: Slot) std.mem.Allocator.Error!void {
-    switch (slot) {
+pub fn formatValue(env: *Environment, value: Value) std.mem.Allocator.Error!void {
+    switch (value) {
         .nil => try env.output.write("nil"),
         .boolean => |b| try env.output.write(if (b) "true" else "false"),
         .number => |n| {
@@ -143,50 +145,50 @@ pub fn formatSlot(env: *Environment, slot: Slot) std.mem.Allocator.Error!void {
             try env.output.write(":");
             try env.output.write(env.symbolSpelling(id));
         },
-        .heap => |v| switch (v.head.kind) {
-            .string => try env.output.write(v.stringBytes()),
-            .object => switch (obj.tagOf(v)) {
-                .class => try env.output.write(env.symbolSpelling(v.heapAs(Class).name)),
+        .heap => |o| switch (o.head.kind) {
+            .string => try env.output.write(o.stringBytes()),
+            .object => switch (obj.tagOf(o)) {
+                .class => try env.output.write(env.symbolSpelling(o.as(Class).name)),
                 .instance => {
-                    const cls = v.heapAs(Instance).class.heapAs(Class);
+                    const cls = o.as(Instance).class.as(Class);
                     try env.output.write(env.symbolSpelling(cls.name));
                     try env.output.write(" instance");
                 },
                 .closure => {
                     try env.output.write("<fn ");
-                    try env.output.write(env.symbolSpelling(v.heapAs(Closure).name));
+                    try env.output.write(env.symbolSpelling(o.as(Closure).name));
                     try env.output.write(">");
                 },
-                .bound_method => try formatSlot(env, .{ .heap = v.heapAs(BoundMethod).method }),
+                .bound_method => try formatValue(env, .{ .heap = o.as(BoundMethod).method }),
                 .native_method => try env.output.write("<native fn>"),
                 .upvalue, .table => unreachable,
             },
-            .root, .nil, .boolean, .number, .symbol => unreachable,
+            .root => unreachable,
         },
     }
 }
 
-fn nativeObjectNot(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeObjectNot(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 0) return error.ArityMismatch;
     return .{ .boolean = !receiver.isTruthy() };
 }
 
-fn nativeObjectEqual(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeObjectEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 1) return error.ArityMismatch;
     return .{ .boolean = receiver.eql(args[0]) };
 }
 
-fn nativeObjectNotEqual(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeObjectNotEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 1) return error.ArityMismatch;
     return .{ .boolean = !receiver.eql(args[0]) };
 }
 
-fn nativeNumberNegate(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberNegate(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 0) return error.ArityMismatch;
     return .{ .number = -receiver.number };
 }
 
-fn expectNumberArg(args: []const Slot) Error!f64 {
+fn expectNumberArg(args: []const Value) Error!f64 {
     if (args.len != 1) return error.ArityMismatch;
     return switch (args[0]) {
         .number => |n| n,
@@ -194,39 +196,39 @@ fn expectNumberArg(args: []const Slot) Error!f64 {
     };
 }
 
-fn nativeNumberAdd(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberAdd(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .number = receiver.number + try expectNumberArg(args) };
 }
 
-fn nativeNumberSubtract(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberSubtract(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .number = receiver.number - try expectNumberArg(args) };
 }
 
-fn nativeNumberMultiply(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberMultiply(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .number = receiver.number * try expectNumberArg(args) };
 }
 
-fn nativeNumberDivide(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberDivide(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .number = receiver.number / try expectNumberArg(args) };
 }
 
-fn nativeNumberGreater(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberGreater(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .boolean = receiver.number > try expectNumberArg(args) };
 }
 
-fn nativeNumberGreaterEqual(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberGreaterEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .boolean = receiver.number >= try expectNumberArg(args) };
 }
 
-fn nativeNumberLess(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberLess(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .boolean = receiver.number < try expectNumberArg(args) };
 }
 
-fn nativeNumberLessEqual(_: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeNumberLessEqual(_: *Machine, receiver: Value, args: []const Value) Error!Value {
     return .{ .boolean = receiver.number <= try expectNumberArg(args) };
 }
 
-fn nativeStringAdd(vm: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeStringAdd(vm: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 1) return error.ArityMismatch;
     if (args[0] != .heap or args[0].heap.head.kind != .string) return error.InvalidOperand;
 
@@ -251,40 +253,40 @@ fn nativeStringAdd(vm: *Machine, receiver: Slot, args: []const Slot) Error!Slot 
     return .{ .heap = interned };
 }
 
-fn nativeSymbolToString(vm: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeSymbolToString(vm: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 0) return error.ArityMismatch;
     const interned = try vm.env.gc.internString(vm.env.symbolSpelling(receiver.symbol));
     return .{ .heap = interned };
 }
 
-fn nativePrint(vm: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativePrint(vm: *Machine, receiver: Value, args: []const Value) Error!Value {
     const value = switch (args.len) {
         0 => receiver,
         1 => args[0],
         else => return error.ArityMismatch,
     };
-    try formatSlot(vm.env, value);
+    try formatValue(vm.env, value);
     try vm.env.output.write("\n");
     return .nil;
 }
 
-fn nativeClock(vm: *Machine, _: Slot, args: []const Slot) Error!Slot {
+fn nativeClock(vm: *Machine, _: Value, args: []const Value) Error!Value {
     if (args.len != 0) return error.ArityMismatch;
     return .{ .number = vm.env.clock.now() };
 }
 
-fn nativeImport(vm: *Machine, _: Slot, args: []const Slot) Error!Slot {
+fn nativeImport(vm: *Machine, _: Value, args: []const Value) Error!Value {
     if (args.len != 1) return error.ArityMismatch;
     if (args[0] != .heap or args[0].heap.head.kind != .string) return error.InvalidOperand;
-    // Extract string `*Value` before re-entering `vm`, as `vm.regs` may reallocate.
+    // Extract string `*GcObject` before re-entering `vm`, as `vm.regs` may reallocate.
     const spec_str = args[0].heap;
     return vm.importModule(spec_str.stringBytes());
 }
 
-fn nativeEval(vm: *Machine, _: Slot, args: []const Slot) Error!Slot {
+fn nativeEval(vm: *Machine, _: Value, args: []const Value) Error!Value {
     if (args.len < 1 or args.len > 2) return error.ArityMismatch;
     if (args[0] != .heap or args[0].heap.head.kind != .string) return error.InvalidOperand;
-    const target_global: ?*@import("../value/Value.zig") = if (args.len == 2) blk: {
+    const target_global: ?*GcObject = if (args.len == 2) blk: {
         if (args[1] != .heap or args[1].heap.head.kind != .object or obj.tagOf(args[1].heap) != .instance) {
             return error.InvalidOperand;
         }
@@ -296,20 +298,20 @@ fn nativeEval(vm: *Machine, _: Slot, args: []const Slot) Error!Slot {
     return vm.evalDynamic(code_str.stringBytes(), .{ .heap = recv_global }, target_global, .eval, null);
 }
 
-fn nativeInstanceEval(vm: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeInstanceEval(vm: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 1) return error.ArityMismatch;
     if (args[0] != .heap or args[0].heap.head.kind != .string) return error.InvalidOperand;
     const code_str = args[0].heap;
     return vm.evalDynamic(code_str.stringBytes(), receiver, null, .instance_eval, null);
 }
 
-fn nativeClassEval(vm: *Machine, receiver: Slot, args: []const Slot) Error!Slot {
+fn nativeClassEval(vm: *Machine, receiver: Value, args: []const Value) Error!Value {
     if (args.len != 1) return error.ArityMismatch;
     if (args[0] != .heap or args[0].heap.head.kind != .string) return error.InvalidOperand;
     if (receiver != .heap or receiver.heap.head.kind != .object or obj.tagOf(receiver.heap) != .class) {
         return error.InvalidOperand;
     }
     const code_str = args[0].heap;
-    const superclass = receiver.heap.heapAs(Class).superclass;
+    const superclass = receiver.heap.as(Class).superclass;
     return vm.evalDynamic(code_str.stringBytes(), receiver, null, .class_eval, superclass);
 }

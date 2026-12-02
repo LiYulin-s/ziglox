@@ -1,7 +1,7 @@
 //! Mark-and-sweep tracing GC backend.
 //!
 //! Tracks outgoing `owner -> target` reference edges (with multiplicity) in a
-//! collector-owned `Node` wrapping each `Value`. `Value.Header.gc_flags` bit 0
+//! collector-owned `Node` wrapping each `GcObject`. `GcObject.Header.gc_flags` bit 0
 //! stores the mark bit, and `Node.gray_next` forms an intrusive gray stack so
 //! `collect()` performs zero heap allocations and cannot fail with OOM.
 //!
@@ -10,11 +10,11 @@
 //! `safepoint()` while `bytes_allocated >= next_gc_bytes`.
 //!
 //! Instances must stay pinned in memory once `gc()` is called (`Gc.root` points
-//! to `self.root_node.value`).
+//! to `self.root_node.object`).
 
 const std = @import("std");
 const Gc = @import("../value/Gc.zig");
-const Value = @import("../value/Value.zig");
+const GcObject = @import("../value/gc_object.zig").GcObject;
 const StringPool = Gc.StringPool;
 const Tracing = @This();
 
@@ -29,8 +29,8 @@ const Node = struct {
     prev: ?*Node = null,
     next: ?*Node = null,
     gray_next: ?*Node = null,
-    edges: std.AutoHashMapUnmanaged(*Value, usize) = .empty,
-    value: Value,
+    edges: std.AutoHashMapUnmanaged(*GcObject, usize) = .empty,
+    object: GcObject,
 };
 
 const BlockLayout = struct {
@@ -41,7 +41,7 @@ const BlockLayout = struct {
 
 gpa: std.mem.Allocator,
 pool: StringPool = .{},
-root_node: Node = .{ .value = Value.initHeap(.root, 0, .@"1", null) },
+root_node: Node = .{ .object = GcObject.init(.root, 0, .@"1", null) },
 head: ?*Node = null,
 tail: ?*Node = null,
 live_objects: usize = 0,
@@ -81,7 +81,7 @@ pub fn gc(self: *Tracing) Gc {
     return .{
         .ctx = self,
         .vtable = &vtable,
-        .root = &self.root_node.value,
+        .root = &self.root_node.object,
     };
 }
 
@@ -104,8 +104,8 @@ fn from(ctx: *anyopaque) *Tracing {
     return @ptrCast(@alignCast(ctx));
 }
 
-fn nodeFromValue(value: *Value) *Node {
-    return @fieldParentPtr("value", value);
+fn nodeFromObject(obj: *GcObject) *Node {
+    return @fieldParentPtr("object", obj);
 }
 
 fn blockLayout(size: u32, alignment: std.mem.Alignment) Gc.Error!BlockLayout {
@@ -129,7 +129,7 @@ fn blockLayoutUnchecked(size: u32, alignment: std.mem.Alignment) BlockLayout {
     };
 }
 
-fn allocUnlinkedNode(self: *Tracing, kind: Value.Kind, size: usize, alignment: std.mem.Alignment) Gc.Error!*Node {
+fn allocUnlinkedNode(self: *Tracing, kind: GcObject.Kind, size: usize, alignment: std.mem.Alignment) Gc.Error!*Node {
     const len = std.math.cast(u32, size) orelse return error.OutOfMemory;
     const layout = try blockLayout(len, alignment);
     const base = self.gpa.rawAlloc(layout.total_size, layout.alloc_align, @returnAddress()) orelse
@@ -137,20 +137,20 @@ fn allocUnlinkedNode(self: *Tracing, kind: Value.Kind, size: usize, alignment: s
     const node: *Node = @ptrCast(@alignCast(base));
     const payload: ?*anyopaque = if (len == 0) null else @ptrCast(base + layout.payload_offset);
     node.* = .{
-        .value = Value.initHeap(kind, len, alignment, payload),
+        .object = GcObject.init(kind, len, alignment, payload),
     };
     return node;
 }
 
 fn destroyUnlinkedNode(self: *Tracing, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.value.head.size, node.value.head.payloadAlignment());
+    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
     node.edges.deinit(self.gpa);
     const base: [*]u8 = @ptrCast(node);
     self.gpa.rawFree(base[0..layout.total_size], layout.alloc_align, @returnAddress());
 }
 
 fn link(self: *Tracing, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.value.head.size, node.value.head.payloadAlignment());
+    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
     node.prev = self.tail;
     node.next = null;
     if (self.tail) |tail| {
@@ -164,7 +164,7 @@ fn link(self: *Tracing, node: *Node) void {
 }
 
 fn unlink(self: *Tracing, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.value.head.size, node.value.head.payloadAlignment());
+    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
     if (node.prev) |prev| {
         prev.next = node.next;
     } else {
@@ -187,7 +187,7 @@ fn markChildren(owner: *Node, gray_head: *?*Node) void {
         const target = target_ptr.*;
         if ((target.head.gc_flags & flag_marked) != 0) continue;
         target.head.gc_flags |= flag_marked;
-        const target_node = nodeFromValue(target);
+        const target_node = nodeFromObject(target);
         target_node.gray_next = gray_head.*;
         gray_head.* = target_node;
     }
@@ -195,7 +195,7 @@ fn markChildren(owner: *Node, gray_head: *?*Node) void {
 
 fn collectNow(self: *Tracing) void {
     // 1. Mark reachable graph from `root_node` using the intrusive gray stack.
-    self.root_node.value.head.gc_flags |= flag_marked;
+    self.root_node.object.head.gc_flags |= flag_marked;
     var gray_head: ?*Node = null;
     markChildren(&self.root_node, &gray_head);
 
@@ -204,17 +204,17 @@ fn collectNow(self: *Tracing) void {
         node.gray_next = null;
         markChildren(node, &gray_head);
     }
-    self.root_node.value.head.gc_flags &= ~flag_marked;
+    self.root_node.object.head.gc_flags &= ~flag_marked;
 
     // 2. Sweep unmarked objects; evict interned strings before freeing bytes.
     var cursor = self.head;
     while (cursor) |node| {
         const next = node.next;
-        if ((node.value.head.gc_flags & flag_marked) != 0) {
-            node.value.head.gc_flags &= ~flag_marked;
+        if ((node.object.head.gc_flags & flag_marked) != 0) {
+            node.object.head.gc_flags &= ~flag_marked;
         } else {
-            if (node.value.head.kind == .string) {
-                self.pool.remove(&node.value);
+            if (node.object.head.kind == .string) {
+                self.pool.remove(&node.object);
             }
             self.unlink(node);
             self.destroyUnlinkedNode(node);
@@ -227,17 +227,17 @@ fn collectNow(self: *Tracing) void {
     self.next_gc_bytes = @max(self.min_threshold, self.bytes_allocated *| self.growth_factor);
 }
 
-fn allocImpl(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment) Gc.Error!*Value {
+fn allocImpl(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment) Gc.Error!*GcObject {
     const self = from(ctx);
     const node = try self.allocUnlinkedNode(.object, size, alignment);
     self.link(node);
-    return &node.value;
+    return &node.object;
 }
 
-fn refImpl(ctx: *anyopaque, owner: ?*Value, target: *Value) Gc.Error!void {
+fn refImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) Gc.Error!void {
     const o = owner orelse return;
     const self = from(ctx);
-    const owner_node = nodeFromValue(o);
+    const owner_node = nodeFromObject(o);
     const entry = try owner_node.edges.getOrPut(self.gpa, target);
     if (entry.found_existing) {
         entry.value_ptr.* += 1;
@@ -246,9 +246,9 @@ fn refImpl(ctx: *anyopaque, owner: ?*Value, target: *Value) Gc.Error!void {
     }
 }
 
-fn derefImpl(_: *anyopaque, owner: ?*Value, target: *Value) void {
+fn derefImpl(_: *anyopaque, owner: ?*GcObject, target: *GcObject) void {
     const o = owner orelse return;
-    const owner_node = nodeFromValue(o);
+    const owner_node = nodeFromObject(o);
     const entry = owner_node.edges.getEntry(target).?;
     if (entry.value_ptr.* > 1) {
         entry.value_ptr.* -= 1;
@@ -272,34 +272,34 @@ fn leaveSafepoint(ctx: *anyopaque) void {
     self.safepoint_depth -= 1;
 }
 
-fn copyImpl(ctx: *anyopaque, src: *Value) Gc.Error!*Value {
+fn copyImpl(ctx: *anyopaque, src: *GcObject) Gc.Error!*GcObject {
     const self = from(ctx);
     const node = try self.allocUnlinkedNode(src.head.kind, src.head.size, src.head.payloadAlignment());
-    @memcpy(node.value.heapBytes(), src.heapBytes());
+    @memcpy(node.object.bytes(), src.bytes());
     self.link(node);
-    return &node.value;
+    return &node.object;
 }
 
 fn collectImpl(ctx: *anyopaque) Gc.Error!void {
     from(ctx).collectNow();
 }
 
-fn lookupStringImpl(ctx: *anyopaque, bytes: []const u8) ?*Value {
+fn lookupStringImpl(ctx: *anyopaque, bytes: []const u8) ?*GcObject {
     return from(ctx).pool.lookup(bytes);
 }
 
-fn internStringImpl(ctx: *anyopaque, bytes: []const u8) Gc.Error!*Value {
+fn internStringImpl(ctx: *anyopaque, bytes: []const u8) Gc.Error!*GcObject {
     const self = from(ctx);
     if (self.pool.lookup(bytes)) |existing| {
         return existing;
     }
     const node = try self.allocUnlinkedNode(.string, bytes.len, .@"1");
     errdefer self.destroyUnlinkedNode(node);
-    @memcpy(node.value.heapBytes(), bytes);
-    const canonical = try self.pool.intern(self.gpa, &node.value);
-    std.debug.assert(canonical == &node.value);
+    @memcpy(node.object.bytes(), bytes);
+    const canonical = try self.pool.intern(self.gpa, &node.object);
+    std.debug.assert(canonical == &node.object);
     self.link(node);
-    return &node.value;
+    return &node.object;
 }
 
 const testing = std.testing;
@@ -456,17 +456,17 @@ test "copy clones payload bytes without copying outgoing edges" {
 
     const child = try g.alloc(4, .@"4");
     const src = try g.alloc(4, .@"4");
-    @memcpy(src.heapBytes(), "wxyz");
+    @memcpy(src.bytes(), "wxyz");
     try g.ref(src, child);
 
     const dst = try g.copy(src);
-    try testing.expectEqualStrings("wxyz", dst.heapBytes());
+    try testing.expectEqualStrings("wxyz", dst.bytes());
     try g.ref(g.root, dst);
 
     // `src` and `child` are unrooted; `dst` must NOT keep `child` alive.
     try g.collect();
     try testing.expectEqual(@as(usize, 1), tr.live_objects);
-    try testing.expectEqualStrings("wxyz", dst.heapBytes());
+    try testing.expectEqualStrings("wxyz", dst.bytes());
 
     g.deref(g.root, dst);
     try g.collect();

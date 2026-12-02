@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Symbols = @import("../Symbols.zig");
-const Value = @import("../value/Value.zig");
+const value_mod = @import("../value.zig");
 const Environment = @import("Environment.zig");
 const Machine = @import("Machine.zig");
 const Trace = @import("Trace.zig");
@@ -11,7 +11,8 @@ const Unit = @import("Unit.zig");
 const obj = @import("object.zig");
 
 const Symbol = Symbols.Symbol;
-const Slot = obj.Slot;
+const GcObject = value_mod.GcObject;
+const Value = value_mod.Value;
 const Closure = obj.Closure;
 const Class = obj.Class;
 const Instance = obj.Instance;
@@ -22,45 +23,45 @@ const ResolvedSymbol = Symbols.ResolvedSymbol;
 const Error = Machine.Error;
 const NativeFn = Environment.NativeFn;
 
-pub inline fn classOf(env: *const Environment, slot: Slot) *Value {
-    return switch (slot) {
+pub inline fn classOf(env: *const Environment, val: Value) *GcObject {
+    return switch (val) {
         .nil => env.builtinClass(.nil),
         .boolean => env.builtinClass(.boolean),
         .number => env.builtinClass(.number),
         .symbol => env.builtinClass(.symbol),
-        .heap => |v| switch (v.head.kind) {
+        .heap => |o| switch (o.head.kind) {
             .string => env.builtinClass(.string),
-            .object => switch (obj.tagOf(v)) {
-                .instance => v.heapAs(Instance).class,
+            .object => switch (obj.tagOf(o)) {
+                .instance => o.as(Instance).class,
                 .class => env.builtinClass(.class),
                 .closure => env.builtinClass(.closure),
                 .bound_method => env.builtinClass(.bound_method),
                 .native_method => env.builtinClass(.native_method),
                 .upvalue, .table => unreachable,
             },
-            .root, .nil, .boolean, .number, .symbol => unreachable,
+            .root => unreachable,
         },
     };
 }
 
 pub fn getGlobalSlow(
     vm: *Machine,
-    global_obj: *Value,
+    global_obj: *GcObject,
     dst_abs: usize,
     id: Symbol,
 ) Error!void {
     try vm.runSafepoint();
     const env = vm.env;
-    const inst = global_obj.heapAs(Instance);
-    const recv: Slot = .{ .heap = global_obj };
+    const inst = global_obj.as(Instance);
+    const recv: Value = .{ .heap = global_obj };
 
     if (env.symbols.lookupPrefixed(.getter, id)) |getter_id| {
         if (Class.lookupMethod(inst.class, getter_id)) |getter_method| {
             return invokeMethod(vm, dst_abs, recv, getter_method, 0, 0);
         }
     }
-    if (Class.lookupMethod(inst.class, id)) |method_val| {
-        const bound = try BoundMethod.alloc(env.gc, recv, method_val);
+    if (Class.lookupMethod(inst.class, id)) |method_obj| {
+        const bound = try BoundMethod.alloc(env.gc, recv, method_obj);
         errdefer env.gc.deref(null, bound);
         try vm.writeReg(dst_abs, .{ .heap = bound });
         env.gc.deref(null, bound);
@@ -73,14 +74,14 @@ pub fn getGlobalSlow(
 
 pub fn setGlobalSlow(
     vm: *Machine,
-    global_obj: *Value,
+    global_obj: *GcObject,
     src_abs: usize,
     id: Symbol,
 ) Error!void {
     try vm.runSafepoint();
     const env = vm.env;
-    const inst = global_obj.heapAs(Instance);
-    const recv: Slot = .{ .heap = global_obj };
+    const inst = global_obj.as(Instance);
+    const recv: Value = .{ .heap = global_obj };
 
     if (env.symbols.lookupPrefixed(.setter, id)) |setter_id| {
         if (Class.lookupMethod(inst.class, setter_id)) |setter_method| {
@@ -98,7 +99,7 @@ pub fn tryFastSend(
     trace: *Trace,
     site: *Trace.CallSite,
     dst_abs: usize,
-    receiver: Slot,
+    receiver: Value,
     args_start: usize,
     argc: usize,
     selector: ResolvedSymbol,
@@ -109,38 +110,38 @@ pub fn tryFastSend(
     // 1. Direct callable dispatch (`f(...)`, `Class(...)`, `bound(...)`).
     if (selector.kind == .plain and selector.bare_id == Symbols.wellKnown(.call)) {
         if (receiver != .heap or receiver.heap.head.kind != .object) return false;
-        const recv_val = receiver.heap;
-        switch (obj.tagOf(recv_val)) {
+        const recv_obj = receiver.heap;
+        switch (obj.tagOf(recv_obj)) {
             .closure => {
-                const cl = recv_val.heapAs(Closure);
+                const cl = recv_obj.as(Closure);
                 const key = Unit.closureKey(cl.unit_id, cl.func_index);
                 if (trace.lookup(site, env.builtinClass(.closure), env.class_epoch, .any, key)) |_| {
-                    try pushClosureCall(vm, dst_abs, receiver, recv_val, args_start, argc);
+                    try pushClosureCall(vm, dst_abs, receiver, recv_obj, args_start, argc);
                     return true;
                 }
             },
             .class => {
-                if (trace.lookup(site, recv_val, env.class_epoch, .any, null)) |entry| {
+                if (trace.lookup(site, recv_obj, env.class_epoch, .any, null)) |entry| {
                     if (entry.target == .constructor) {
-                        const inst_val = try Instance.alloc(env.gc, recv_val);
-                        errdefer env.gc.deref(null, inst_val);
+                        const inst_obj = try Instance.alloc(env.gc, recv_obj);
+                        errdefer env.gc.deref(null, inst_obj);
                         if (entry.target.constructor.init_method) |init_m| {
-                            try invokeMethod(vm, dst_abs, .{ .heap = inst_val }, init_m, args_start, argc);
-                            env.gc.deref(null, inst_val);
+                            try invokeMethod(vm, dst_abs, .{ .heap = inst_obj }, init_m, args_start, argc);
+                            env.gc.deref(null, inst_obj);
                             return true;
                         }
                         if (argc != 0) return error.ArityMismatch;
-                        try vm.writeReg(dst_abs, .{ .heap = inst_val });
-                        env.gc.deref(null, inst_val);
+                        try vm.writeReg(dst_abs, .{ .heap = inst_obj });
+                        env.gc.deref(null, inst_obj);
                         return true;
                     }
                 }
             },
             .bound_method => {
-                const bm = recv_val.heapAs(BoundMethod);
+                const bm = recv_obj.as(BoundMethod);
                 if (trace.lookup(site, bm.method, env.class_epoch, .any, null)) |entry| {
                     if (entry.target == .bound_target) {
-                        try invokeMethod(vm, dst_abs, bm.receiver.toSlot(), entry.target.bound_target, args_start, argc);
+                        try invokeMethod(vm, dst_abs, bm.receiver.toValue(), entry.target.bound_target, args_start, argc);
                         return true;
                     }
                 }
@@ -153,7 +154,7 @@ pub fn tryFastSend(
     // 2. Property getters & setters on instances.
     if (selector.kind == .getter) {
         if (receiver == .heap and receiver.heap.head.kind == .object and obj.tagOf(receiver.heap) == .instance) {
-            const inst = receiver.heap.heapAs(Instance);
+            const inst = receiver.heap.as(Instance);
             if (trace.lookup(site, inst.class, env.class_epoch, .any, null)) |entry| {
                 switch (entry.target) {
                     .instance_field => {
@@ -162,9 +163,9 @@ pub fn tryFastSend(
                             return true;
                         }
                     },
-                    .method_getter => |m_val| {
+                    .method_getter => |m_obj| {
                         if (inst.fields == null or GcTable.get(inst.fields, selector.bare_id) == null) {
-                            const bound = try BoundMethod.alloc(env.gc, receiver, m_val);
+                            const bound = try BoundMethod.alloc(env.gc, receiver, m_obj);
                             errdefer env.gc.deref(null, bound);
                             try vm.writeReg(dst_abs, .{ .heap = bound });
                             env.gc.deref(null, bound);
@@ -180,12 +181,12 @@ pub fn tryFastSend(
 
     if (selector.kind == .setter) {
         if (receiver == .heap and receiver.heap.head.kind == .object and obj.tagOf(receiver.heap) == .instance) {
-            const inst_val = receiver.heap;
-            const inst = inst_val.heapAs(Instance);
+            const inst_obj = receiver.heap;
+            const inst = inst_obj.as(Instance);
             if (trace.lookup(site, inst.class, env.class_epoch, .any, null)) |entry| {
                 if (entry.target == .instance_field) {
                     const val = vm.regs.items[args_start];
-                    try GcTable.put(env.gc, inst_val, &inst.fields, selector.bare_id, val);
+                    try GcTable.put(env.gc, inst_obj, &inst.fields, selector.bare_id, val);
                     try vm.writeReg(dst_abs, val);
                     return true;
                 }
@@ -197,19 +198,19 @@ pub fn tryFastSend(
     // 3. Plain operators and method sends.
     const guard_class = classOf(env, receiver);
     const arg0_kind: Trace.ArgKind = if (selector.bare_id < Symbols.operator_count and argc == 1)
-        Trace.ArgKind.fromSlot(vm.regs.items[args_start])
+        Trace.ArgKind.fromValue(vm.regs.items[args_start])
     else
         .any;
 
     if (trace.lookup(site, guard_class, env.class_epoch, arg0_kind, null)) |entry| {
         if (entry.is_instance_method) {
-            const inst_val = receiver.heap;
-            const inst = inst_val.heapAs(Instance);
+            const inst_obj = receiver.heap;
+            const inst = inst_obj.as(Instance);
             if (inst.fields != null and GcTable.get(inst.fields, selector.bare_id) != null) {
                 return false; // Instance field shadows class method.
             }
-            if (inst_val == caller_unit.global_object and inst_val != env.global_object) {
-                const env_fields = env.global_object.heapAs(Instance).fields;
+            if (inst_obj == caller_unit.global_object and inst_obj != env.global_object) {
+                const env_fields = env.global_object.as(Instance).fields;
                 if (env_fields != null and GcTable.get(env_fields, selector.bare_id) != null) {
                     return false; // Environment global shadows Object method.
                 }
@@ -220,24 +221,24 @@ pub fn tryFastSend(
                 try invokeNativeFn(vm, dst_abs, receiver, fn_ptr, args_start, argc);
                 return true;
             },
-            .closure => |cl_val| {
-                try pushClosureCall(vm, dst_abs, receiver, cl_val, args_start, argc);
+            .closure => |cl_obj| {
+                try pushClosureCall(vm, dst_abs, receiver, cl_obj, args_start, argc);
                 return true;
             },
             .instance_field => {
-                const inst = receiver.heap.heapAs(Instance);
+                const inst = receiver.heap.as(Instance);
                 if (GcTable.get(inst.fields, selector.bare_id)) |field_val| {
                     try execCall(vm, trace, null, dst_abs, field_val, args_start, argc);
                     return true;
                 }
             },
             .env_global_field => {
-                const inst_val = receiver.heap;
-                const inst = inst_val.heapAs(Instance);
-                if (inst_val == caller_unit.global_object and
+                const inst_obj = receiver.heap;
+                const inst = inst_obj.as(Instance);
+                if (inst_obj == caller_unit.global_object and
                     (inst.fields == null or GcTable.get(inst.fields, selector.bare_id) == null))
                 {
-                    if (GcTable.get(env.global_object.heapAs(Instance).fields, selector.bare_id)) |field_val| {
+                    if (GcTable.get(env.global_object.as(Instance).fields, selector.bare_id)) |field_val| {
                         try execCall(vm, trace, null, dst_abs, field_val, args_start, argc);
                         return true;
                     }
@@ -254,7 +255,7 @@ pub fn execSend(
     caller_unit: *Unit,
     site: ?*Trace.CallSite,
     dst_abs: usize,
-    receiver: Slot,
+    receiver: Value,
     args_start: usize,
     argc: usize,
     selector: ResolvedSymbol,
@@ -265,8 +266,8 @@ pub fn execSend(
 
     // Instance property getter / setter / field-shadows-method rules.
     if (is_instance) {
-        const inst_val = receiver.heap;
-        const inst = inst_val.heapAs(Instance);
+        const inst_obj = receiver.heap;
+        const inst = inst_obj.as(Instance);
 
         switch (selector.kind) {
             .getter => {
@@ -284,8 +285,8 @@ pub fn execSend(
                 if (Class.lookupMethod(inst.class, selector.id)) |getter_method| {
                     return invokeMethod(vm, dst_abs, receiver, getter_method, args_start, argc);
                 }
-                if (Class.lookupMethod(inst.class, selector.bare_id)) |method_val| {
-                    const bound = try BoundMethod.alloc(env.gc, receiver, method_val);
+                if (Class.lookupMethod(inst.class, selector.bare_id)) |method_obj| {
+                    const bound = try BoundMethod.alloc(env.gc, receiver, method_obj);
                     errdefer env.gc.deref(null, bound);
                     try vm.writeReg(dst_abs, .{ .heap = bound });
                     env.gc.deref(null, bound);
@@ -294,7 +295,7 @@ pub fn execSend(
                             .guard_class = inst.class,
                             .class_epoch = env.class_epoch,
                             .is_instance_method = true,
-                            .target = .{ .method_getter = method_val },
+                            .target = .{ .method_getter = method_obj },
                         });
                     }
                     return;
@@ -302,7 +303,7 @@ pub fn execSend(
                 if (try tryMethodMissing(vm, dst_abs, receiver, inst.class, .none, selector.id, args_start, argc)) {
                     return;
                 }
-                return if (inst_val == caller_unit.global_object) error.UndefinedVariable else error.UndefinedProperty;
+                return if (inst_obj == caller_unit.global_object) error.UndefinedVariable else error.UndefinedProperty;
             },
             .setter => {
                 std.debug.assert(argc == 1);
@@ -310,7 +311,7 @@ pub fn execSend(
                     return invokeMethod(vm, dst_abs, receiver, setter_method, args_start, argc);
                 }
                 const val = vm.regs.items[args_start];
-                try GcTable.put(env.gc, inst_val, &inst.fields, selector.bare_id, val);
+                try GcTable.put(env.gc, inst_obj, &inst.fields, selector.bare_id, val);
                 try vm.writeReg(dst_abs, val);
                 if (site) |st| {
                     try caller_trace.?.record(st, .{
@@ -334,8 +335,8 @@ pub fn execSend(
                     return execCall(vm, caller_trace, null, dst_abs, field_val, args_start, argc);
                 }
                 // Unqualified global call inside an imported module falls back to `env.global_object`.
-                if (inst_val == caller_unit.global_object and inst_val != env.global_object) {
-                    if (GcTable.get(env.global_object.heapAs(Instance).fields, selector.bare_id)) |env_field_val| {
+                if (inst_obj == caller_unit.global_object and inst_obj != env.global_object) {
+                    if (GcTable.get(env.global_object.as(Instance).fields, selector.bare_id)) |env_field_val| {
                         if (site) |st| {
                             try caller_trace.?.record(st, .{
                                 .guard_class = inst.class,
@@ -364,8 +365,8 @@ pub fn execSend(
             if (Class.lookupMethod(cls, selector.id)) |getter_method| {
                 return invokeMethod(vm, dst_abs, receiver, getter_method, args_start, argc);
             }
-            if (Class.lookupMethod(cls, selector.bare_id)) |method_val| {
-                const bound = try BoundMethod.alloc(env.gc, receiver, method_val);
+            if (Class.lookupMethod(cls, selector.bare_id)) |method_obj| {
+                const bound = try BoundMethod.alloc(env.gc, receiver, method_obj);
                 errdefer env.gc.deref(null, bound);
                 try vm.writeReg(dst_abs, .{ .heap = bound });
                 env.gc.deref(null, bound);
@@ -386,16 +387,16 @@ pub fn execSend(
 
     // Standard Smalltalk class-hierarchy method lookup.
     const cls = classOf(env, receiver);
-    if (Class.lookupMethod(cls, selector.bare_id)) |method_val| {
+    if (Class.lookupMethod(cls, selector.bare_id)) |method_obj| {
         const arg0_kind: Trace.ArgKind = if (selector.bare_id < Symbols.operator_count and argc == 1)
-            Trace.ArgKind.fromSlot(vm.regs.items[args_start])
+            Trace.ArgKind.fromValue(vm.regs.items[args_start])
         else
             .any;
-        try invokeMethod(vm, dst_abs, receiver, method_val, args_start, argc);
+        try invokeMethod(vm, dst_abs, receiver, method_obj, args_start, argc);
         if (site) |st| {
-            const target: Trace.Target = switch (obj.tagOf(method_val)) {
-                .closure => .{ .closure = method_val },
-                .native_method => .{ .native_method = method_val.heapAs(NativeMethod).func },
+            const target: Trace.Target = switch (obj.tagOf(method_obj)) {
+                .closure => .{ .closure = method_obj },
+                .native_method => .{ .native_method = method_obj.as(NativeMethod).func },
                 else => return,
             };
             try caller_trace.?.record(st, .{
@@ -425,30 +426,30 @@ pub fn execSendSuper(
     caller_unit: *Unit,
     site: ?*Trace.CallSite,
     dst_abs: usize,
-    receiver: Slot,
-    super_slot: Slot,
+    receiver: Value,
+    super_val: Value,
     args_start: usize,
     argc: usize,
     selector: ResolvedSymbol,
 ) Error!void {
-    if (super_slot != .heap or super_slot.heap.head.kind != .object or obj.tagOf(super_slot.heap) != .class) {
+    if (super_val != .heap or super_val.heap.head.kind != .object or obj.tagOf(super_val.heap) != .class) {
         return error.SuperclassMustBeClass;
     }
     const env = vm.env;
     const caller_trace = caller_unit.trace();
-    const super_class = super_slot.heap;
+    const super_class = super_val.heap;
 
     if (site) |st| {
         if (caller_trace.?.lookup(st, super_class, env.class_epoch, .any, null)) |entry| {
             switch (entry.target) {
-                .closure => |cl_val| {
-                    return pushClosureCall(vm, dst_abs, receiver, cl_val, args_start, argc);
+                .closure => |cl_obj| {
+                    return pushClosureCall(vm, dst_abs, receiver, cl_obj, args_start, argc);
                 },
                 .native_method => |fn_ptr| {
                     return invokeNativeFn(vm, dst_abs, receiver, fn_ptr, args_start, argc);
                 },
-                .method_getter => |m_val| {
-                    const bound = try BoundMethod.alloc(env.gc, receiver, m_val);
+                .method_getter => |m_obj| {
+                    const bound = try BoundMethod.alloc(env.gc, receiver, m_obj);
                     errdefer env.gc.deref(null, bound);
                     try vm.writeReg(dst_abs, .{ .heap = bound });
                     env.gc.deref(null, bound);
@@ -465,7 +466,7 @@ pub fn execSendSuper(
         }
     }
 
-    const method_val = Class.lookupMethod(super_class, selector.bare_id) orelse {
+    const method_obj = Class.lookupMethod(super_class, selector.bare_id) orelse {
         if (selector.bare_id != Symbols.wellKnown(.method_missing) and
             try tryMethodMissing(vm, dst_abs, receiver, super_class, .none, selector.id, args_start, argc))
         {
@@ -475,7 +476,7 @@ pub fn execSendSuper(
     };
 
     if (selector.kind == .getter) {
-        const bound = try BoundMethod.alloc(env.gc, receiver, method_val);
+        const bound = try BoundMethod.alloc(env.gc, receiver, method_obj);
         errdefer env.gc.deref(null, bound);
         try vm.writeReg(dst_abs, .{ .heap = bound });
         env.gc.deref(null, bound);
@@ -483,15 +484,15 @@ pub fn execSendSuper(
             try caller_trace.?.record(st, .{
                 .guard_class = super_class,
                 .class_epoch = env.class_epoch,
-                .target = .{ .method_getter = method_val },
+                .target = .{ .method_getter = method_obj },
             });
         }
     } else {
-        try invokeMethod(vm, dst_abs, receiver, method_val, args_start, argc);
+        try invokeMethod(vm, dst_abs, receiver, method_obj, args_start, argc);
         if (site) |st| {
-            const target: Trace.Target = switch (obj.tagOf(method_val)) {
-                .closure => .{ .closure = method_val },
-                .native_method => .{ .native_method = method_val.heapAs(NativeMethod).func },
+            const target: Trace.Target = switch (obj.tagOf(method_obj)) {
+                .closure => .{ .closure = method_obj },
+                .native_method => .{ .native_method = method_obj.as(NativeMethod).func },
                 else => unreachable,
             };
             try caller_trace.?.record(st, .{
@@ -508,7 +509,7 @@ pub fn execCall(
     caller_trace: ?*Trace,
     site: ?*Trace.CallSite,
     dst_abs: usize,
-    callee: Slot,
+    callee: Value,
     args_start: usize,
     argc: usize,
 ) Error!void {
@@ -520,12 +521,12 @@ pub fn execCall(
         }
         return error.NotCallable;
     }
-    const callee_val = callee.heap;
-    switch (obj.tagOf(callee_val)) {
+    const callee_obj = callee.heap;
+    switch (obj.tagOf(callee_obj)) {
         .closure => {
-            const cl = callee_val.heapAs(Closure);
+            const cl = callee_obj.as(Closure);
             const key = Unit.closureKey(cl.unit_id, cl.func_index);
-            try pushClosureCall(vm, dst_abs, callee, callee_val, args_start, argc);
+            try pushClosureCall(vm, dst_abs, callee, callee_obj, args_start, argc);
             if (site) |st| {
                 try caller_trace.?.record(st, .{
                     .guard_class = env.builtinClass(.closure),
@@ -535,8 +536,8 @@ pub fn execCall(
             }
         },
         .bound_method => {
-            const bm = callee_val.heapAs(BoundMethod);
-            try invokeMethod(vm, dst_abs, bm.receiver.toSlot(), bm.method, args_start, argc);
+            const bm = callee_obj.as(BoundMethod);
+            try invokeMethod(vm, dst_abs, bm.receiver.toValue(), bm.method, args_start, argc);
             if (site) |st| {
                 try caller_trace.?.record(st, .{
                     .guard_class = bm.method,
@@ -546,31 +547,31 @@ pub fn execCall(
             }
         },
         .native_method => {
-            try invokeNative(vm, dst_abs, .nil, callee_val, args_start, argc);
+            try invokeNative(vm, dst_abs, .nil, callee_obj, args_start, argc);
         },
         .class => {
-            const inst_val = try Instance.alloc(env.gc, callee_val);
-            errdefer env.gc.deref(null, inst_val);
+            const inst_obj = try Instance.alloc(env.gc, callee_obj);
+            errdefer env.gc.deref(null, inst_obj);
 
-            const init_method = Class.lookupMethod(callee_val, Symbols.wellKnown(.init));
+            const init_method = Class.lookupMethod(callee_obj, Symbols.wellKnown(.init));
             if (init_method) |im| {
-                try invokeMethod(vm, dst_abs, .{ .heap = inst_val }, im, args_start, argc);
-                env.gc.deref(null, inst_val);
+                try invokeMethod(vm, dst_abs, .{ .heap = inst_obj }, im, args_start, argc);
+                env.gc.deref(null, inst_obj);
             } else {
                 if (argc != 0) return error.ArityMismatch;
-                try vm.writeReg(dst_abs, .{ .heap = inst_val });
-                env.gc.deref(null, inst_val);
+                try vm.writeReg(dst_abs, .{ .heap = inst_obj });
+                env.gc.deref(null, inst_obj);
             }
             if (site) |st| {
                 try caller_trace.?.record(st, .{
-                    .guard_class = callee_val,
+                    .guard_class = callee_obj,
                     .class_epoch = env.class_epoch,
                     .target = .{ .constructor = .{ .init_method = init_method } },
                 });
             }
         },
         .instance => {
-            const cls = callee_val.heapAs(Instance).class;
+            const cls = callee_obj.as(Instance).class;
             if (Class.lookupMethod(cls, sym_call)) |call_method| {
                 return invokeMethod(vm, dst_abs, callee, call_method, args_start, argc);
             }
@@ -586,8 +587,8 @@ pub fn execCall(
 fn tryMethodMissing(
     vm: *Machine,
     dst_abs: usize,
-    receiver: Slot,
-    start_class: *Value,
+    receiver: Value,
+    start_class: *GcObject,
     prefix: Symbols.Prefix,
     selector_id: Symbol,
     args_start: usize,
@@ -601,8 +602,8 @@ fn tryMethodMissing(
 fn invokeMethodMissing(
     vm: *Machine,
     dst_abs: usize,
-    receiver: Slot,
-    mm_method: *Value,
+    receiver: Value,
+    mm_method: *GcObject,
     prefix: Symbols.Prefix,
     selector_id: Symbol,
     args_start: usize,
@@ -610,11 +611,11 @@ fn invokeMethodMissing(
 ) Error!void {
     const env = vm.env;
     const sel_id = try env.symbols.internPrefixed(env.gpa, prefix, selector_id);
-    const sel_slot: Slot = .{ .symbol = sel_id };
+    const sel_val: Value = .{ .symbol = sel_id };
 
     switch (obj.tagOf(mm_method)) {
         .closure => {
-            const cl = mm_method.heapAs(Closure);
+            const cl = mm_method.as(Closure);
             const target_unit = env.units.items[cl.unit_id];
             const func = target_unit.functions[cl.func_index];
             if (1 + argc != func.arity) return error.ArityMismatch;
@@ -635,7 +636,7 @@ fn invokeMethodMissing(
             });
 
             try vm.writeReg(new_base, receiver);
-            try vm.writeReg(new_base + 1, sel_slot);
+            try vm.writeReg(new_base + 1, sel_val);
             for (0..argc) |i| {
                 const arg = vm.regs.items[args_start + i];
                 try vm.writeReg(new_base + 2 + i, arg);
@@ -651,19 +652,19 @@ fn invokeMethodMissing(
         },
         .native_method => {
             const total = 1 + argc;
-            var stack_buf: [16]Slot = undefined;
+            var stack_buf: [16]Value = undefined;
             const mm_args = if (total <= stack_buf.len)
                 stack_buf[0..total]
             else
-                try vm.gpa.alloc(Slot, total);
+                try vm.gpa.alloc(Value, total);
             defer if (total > stack_buf.len) vm.gpa.free(mm_args);
 
-            mm_args[0] = sel_slot;
+            mm_args[0] = sel_val;
             if (argc > 0) {
                 @memcpy(mm_args[1..], vm.regs.items[args_start .. args_start + argc]);
             }
 
-            const func: NativeFn = @ptrCast(@alignCast(mm_method.heapAs(NativeMethod).func));
+            const func: NativeFn = @ptrCast(@alignCast(mm_method.as(NativeMethod).func));
             const result = try func(vm, receiver, mm_args);
             errdefer if (result == .heap) env.gc.deref(null, result.heap);
             try vm.writeReg(dst_abs, result);
@@ -676,14 +677,14 @@ fn invokeMethodMissing(
 fn invokeMethod(
     vm: *Machine,
     dst_abs: usize,
-    receiver: Slot,
-    method_val: *Value,
+    receiver: Value,
+    method_obj: *GcObject,
     args_start: usize,
     argc: usize,
 ) Error!void {
-    switch (obj.tagOf(method_val)) {
-        .closure => return pushClosureCall(vm, dst_abs, receiver, method_val, args_start, argc),
-        .native_method => return invokeNative(vm, dst_abs, receiver, method_val, args_start, argc),
+    switch (obj.tagOf(method_obj)) {
+        .closure => return pushClosureCall(vm, dst_abs, receiver, method_obj, args_start, argc),
+        .native_method => return invokeNative(vm, dst_abs, receiver, method_obj, args_start, argc),
         else => return error.NotCallable,
     }
 }
@@ -691,13 +692,13 @@ fn invokeMethod(
 fn pushClosureCall(
     vm: *Machine,
     dst_abs: usize,
-    receiver: Slot,
-    closure_val: *Value,
+    receiver: Value,
+    closure_obj: *GcObject,
     args_start: usize,
     argc: usize,
 ) Error!void {
     const env = vm.env;
-    const cl = closure_val.heapAs(Closure);
+    const cl = closure_obj.as(Closure);
     const target_unit = env.units.items[cl.unit_id];
     const func = target_unit.functions[cl.func_index];
     if (argc != func.arity) return error.ArityMismatch;
@@ -713,7 +714,7 @@ fn pushClosureCall(
         .func_id = func_id,
         .base = new_base,
         .reg_count = func.reg_count,
-        .closure = closure_val,
+        .closure = closure_obj,
         .return_dst = dst_abs,
     });
 
@@ -736,18 +737,18 @@ fn pushClosureCall(
 inline fn invokeNative(
     vm: *Machine,
     dst_abs: usize,
-    receiver: Slot,
-    native_val: *Value,
+    receiver: Value,
+    native_obj: *GcObject,
     args_start: usize,
     argc: usize,
 ) Error!void {
-    return invokeNativeFn(vm, dst_abs, receiver, native_val.heapAs(NativeMethod).func, args_start, argc);
+    return invokeNativeFn(vm, dst_abs, receiver, native_obj.as(NativeMethod).func, args_start, argc);
 }
 
 inline fn invokeNativeFn(
     vm: *Machine,
     dst_abs: usize,
-    receiver: Slot,
+    receiver: Value,
     func_ptr: *const anyopaque,
     args_start: usize,
     argc: usize,
