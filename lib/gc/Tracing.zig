@@ -1,16 +1,24 @@
-//! Mark-and-sweep tracing GC backend.
+//! Generational mark-and-sweep tracing GC backend.
 //!
-//! Tracks outgoing `owner -> target` reference edges (with multiplicity) in a
-//! collector-owned `Node` wrapping each `GcObject`. `GcObject.Header.gc_flags` bit 0
-//! stores the mark bit, and `Node.gray_next` forms an intrusive gray stack so
-//! `collect()` performs zero heap allocations and cannot fail with OOM.
+//! Packs collector metadata directly into `GcObject.Header.gc_word` (64-bit:
+//! inline root refcount, cached allocation size, and remembered-set membership)
+//! and `GcObject.Header.gc_flags` (8-bit: mark bit, root-list membership,
+//! mark-stack overflow bit, edge storage mode, inline edge length, and generation).
 //!
-//! Allocation, copying, and string interning never trigger collection implicitly.
-//! Collection runs on explicit `collect()` or when entering an outermost
-//! `safepoint()` while `bytes_allocated >= next_gc_bytes`.
+//! Each collector `Node` fits in a single 64-byte cache line (`next`, 4-slot
+//! inline edge buffer spilling to `AutoHashMap` only at >4 edges, and `GcObject`),
+//! eliminating per-object hash table allocations for common VM objects (`Closure`,
+//! `Upvalue`, `BoundMethod`, `Instance`, binary-tree nodes) and eliminating the
+//! root hash table completely via lazy root-array compaction.
+//!
+//! Marking uses a stack-local fixed worklist with a zero-allocation overflow
+//! fallback and skips leaf objects (`inline_len == 0`) directly from `gc_flags`.
+//! `gc.ref(owner, target)` acts as an explicit write barrier for Old -> Young
+//! edges; Minor GC sweeps only the Young list and promotes survivors to Old,
+//! while explicit `collect()` or Old-generation growth triggers a full Major GC.
 //!
 //! Instances must stay pinned in memory once `gc()` is called (`Gc.root` points
-//! to `self.root_node.object`).
+//! to `self.root_object`).
 
 const std = @import("std");
 const Gc = @import("../value/Gc.zig");
@@ -18,18 +26,43 @@ const GcObject = @import("../value/gc_object.zig").GcObject;
 const StringPool = Gc.StringPool;
 const Tracing = @This();
 
-const flag_marked: u8 = 0x01;
+const inline_edge_cap: usize = 4;
+const gray_stack_cap: usize = 2048;
+
+const GcFlags = packed struct(u8) {
+    marked: bool = false,
+    in_roots: bool = false,
+    overflow: bool = false,
+    edges_is_map: bool = false,
+    inline_len: u3 = 0,
+    is_old: bool = false,
+};
+
+const GcWord = packed struct(u64) {
+    /// Direct O(1) root reference count (`gc.ref(gc.root, target)`).
+    root_count: u32 = 0,
+    /// Cached total allocation block size; `0` falls back to `blockLayoutUnchecked`.
+    alloc_bytes: u31 = 0,
+    /// Whether this Old-generation node is currently recorded in `remembered`.
+    in_remembered: bool = false,
+};
 
 pub const Options = struct {
     initial_threshold: usize = 64 * 1024,
     growth_factor: usize = 2,
 };
 
+const EdgeMap = std.AutoHashMapUnmanaged(*GcObject, usize);
+
+const EdgeStorage = extern union {
+    inlined: [inline_edge_cap]*GcObject,
+    /// Heap-allocated `EdgeMap` (used only when an object exceeds `inline_edge_cap` edges).
+    map_ptr: *EdgeMap,
+};
+
 const Node = struct {
-    prev: ?*Node = null,
     next: ?*Node = null,
-    gray_next: ?*Node = null,
-    edges: std.AutoHashMapUnmanaged(*GcObject, usize) = .empty,
+    edges: EdgeStorage = .{ .inlined = undefined },
     object: GcObject,
 };
 
@@ -39,17 +72,29 @@ const BlockLayout = struct {
     total_size: usize,
 };
 
+comptime {
+    std.debug.assert(@sizeOf(GcFlags) == 1 and @bitSizeOf(GcFlags) == 8);
+    std.debug.assert(@sizeOf(GcWord) == 8 and @bitSizeOf(GcWord) == 64);
+    std.debug.assert(@sizeOf(Node) == 64 and @alignOf(Node) == 8);
+}
+
 gpa: std.mem.Allocator,
 pool: StringPool = .{},
-root_node: Node = .{ .object = GcObject.init(.root, 0, .@"1", null) },
-head: ?*Node = null,
-tail: ?*Node = null,
+root_object: GcObject = GcObject.init(.root, 0, .@"1", null),
+roots: std.ArrayListUnmanaged(*GcObject) = .empty,
+remembered: std.ArrayListUnmanaged(*Node) = .empty,
+young_head: ?*Node = null,
+old_head: ?*Node = null,
 live_objects: usize = 0,
 bytes_allocated: usize = 0,
+old_bytes: usize = 0,
 min_threshold: usize,
 next_gc_bytes: usize,
+next_major_bytes: usize,
 growth_factor: usize,
 collections: usize = 0,
+minor_collections: usize = 0,
+major_collections: usize = 0,
 safepoint_depth: usize = 0,
 
 pub fn init(gpa: std.mem.Allocator, options: Options) Tracing {
@@ -58,22 +103,21 @@ pub fn init(gpa: std.mem.Allocator, options: Options) Tracing {
         .gpa = gpa,
         .min_threshold = options.initial_threshold,
         .next_gc_bytes = options.initial_threshold,
+        .next_major_bytes = options.initial_threshold *| options.growth_factor,
         .growth_factor = options.growth_factor,
     };
 }
 
 pub fn deinit(self: *Tracing) void {
-    self.root_node.edges.deinit(self.gpa);
-    var cursor = self.head;
-    while (cursor) |node| {
-        const next = node.next;
-        self.destroyUnlinkedNode(node);
-        cursor = next;
-    }
-    self.head = null;
-    self.tail = null;
+    self.roots.deinit(self.gpa);
+    self.remembered.deinit(self.gpa);
+    self.destroyList(self.young_head);
+    self.destroyList(self.old_head);
+    self.young_head = null;
+    self.old_head = null;
     self.live_objects = 0;
     self.bytes_allocated = 0;
+    self.old_bytes = 0;
     self.pool.deinit(self.gpa);
 }
 
@@ -81,7 +125,7 @@ pub fn gc(self: *Tracing) Gc {
     return .{
         .ctx = self,
         .vtable = &vtable,
-        .root = &self.root_node.object,
+        .root = &self.root_object,
     };
 }
 
@@ -100,12 +144,28 @@ const vtable: Gc.VTable = .{
     .internString = internStringImpl,
 };
 
-fn from(ctx: *anyopaque) *Tracing {
+inline fn from(ctx: *anyopaque) *Tracing {
     return @ptrCast(@alignCast(ctx));
 }
 
-fn nodeFromObject(obj: *GcObject) *Node {
+inline fn nodeFromObject(obj: *GcObject) *Node {
     return @fieldParentPtr("object", obj);
+}
+
+inline fn readFlags(obj: *const GcObject) GcFlags {
+    return @bitCast(obj.head.gc_flags);
+}
+
+inline fn writeFlags(obj: *GcObject, flags: GcFlags) void {
+    obj.head.gc_flags = @bitCast(flags);
+}
+
+inline fn readWord(obj: *const GcObject) GcWord {
+    return @bitCast(obj.head.gc_word);
+}
+
+inline fn writeWord(obj: *GcObject, word: GcWord) void {
+    obj.head.gc_word = @bitCast(word);
 }
 
 fn blockLayout(size: u32, alignment: std.mem.Alignment) Gc.Error!BlockLayout {
@@ -129,6 +189,12 @@ fn blockLayoutUnchecked(size: u32, alignment: std.mem.Alignment) BlockLayout {
     };
 }
 
+inline fn nodeTotalSize(node: *const Node) usize {
+    const cached = readWord(&node.object).alloc_bytes;
+    if (cached != 0) return cached;
+    return blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment()).total_size;
+}
+
 fn allocUnlinkedNode(self: *Tracing, kind: GcObject.Kind, size: usize, alignment: std.mem.Alignment) Gc.Error!*Node {
     const len = std.math.cast(u32, size) orelse return error.OutOfMemory;
     const layout = try blockLayout(len, alignment);
@@ -139,106 +205,91 @@ fn allocUnlinkedNode(self: *Tracing, kind: GcObject.Kind, size: usize, alignment
     node.* = .{
         .object = GcObject.init(kind, len, alignment, payload),
     };
+    const cached: u31 = if (layout.total_size <= std.math.maxInt(u31))
+        @intCast(layout.total_size)
+    else
+        0;
+    writeWord(&node.object, .{ .alloc_bytes = cached });
     return node;
 }
 
 fn destroyUnlinkedNode(self: *Tracing, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
-    node.edges.deinit(self.gpa);
+    const flags = readFlags(&node.object);
+    if (flags.edges_is_map) {
+        node.edges.map_ptr.deinit(self.gpa);
+        self.gpa.destroy(node.edges.map_ptr);
+    }
+    const total_size = nodeTotalSize(node);
+    const alloc_align = node.object.head.payloadAlignment().max(.of(Node));
     const base: [*]u8 = @ptrCast(node);
-    self.gpa.rawFree(base[0..layout.total_size], layout.alloc_align, @returnAddress());
+    self.gpa.rawFree(base[0..total_size], alloc_align, @returnAddress());
 }
 
-fn link(self: *Tracing, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
-    node.prev = self.tail;
-    node.next = null;
-    if (self.tail) |tail| {
-        tail.next = node;
-    } else {
-        self.head = node;
-    }
-    self.tail = node;
-    self.live_objects += 1;
-    self.bytes_allocated += layout.total_size;
-}
-
-fn unlink(self: *Tracing, node: *Node) void {
-    const layout = blockLayoutUnchecked(node.object.head.size, node.object.head.payloadAlignment());
-    if (node.prev) |prev| {
-        prev.next = node.next;
-    } else {
-        self.head = node.next;
-    }
-    if (node.next) |next| {
-        next.prev = node.prev;
-    } else {
-        self.tail = node.prev;
-    }
-    node.prev = null;
-    node.next = null;
-    self.live_objects -= 1;
-    self.bytes_allocated -= layout.total_size;
-}
-
-fn markChildren(owner: *Node, gray_head: *?*Node) void {
-    var it = owner.edges.keyIterator();
-    while (it.next()) |target_ptr| {
-        const target = target_ptr.*;
-        if ((target.head.gc_flags & flag_marked) != 0) continue;
-        target.head.gc_flags |= flag_marked;
-        const target_node = nodeFromObject(target);
-        target_node.gray_next = gray_head.*;
-        gray_head.* = target_node;
-    }
-}
-
-fn collectNow(self: *Tracing) void {
-    // 1. Mark reachable graph from `root_node` using the intrusive gray stack.
-    self.root_node.object.head.gc_flags |= flag_marked;
-    var gray_head: ?*Node = null;
-    markChildren(&self.root_node, &gray_head);
-
-    while (gray_head) |node| {
-        gray_head = node.gray_next;
-        node.gray_next = null;
-        markChildren(node, &gray_head);
-    }
-    self.root_node.object.head.gc_flags &= ~flag_marked;
-
-    // 2. Sweep unmarked objects; evict interned strings before freeing bytes.
-    var cursor = self.head;
+fn destroyList(self: *Tracing, head: ?*Node) void {
+    var cursor = head;
     while (cursor) |node| {
         const next = node.next;
-        if ((node.object.head.gc_flags & flag_marked) != 0) {
-            node.object.head.gc_flags &= ~flag_marked;
-        } else {
-            if (node.object.head.kind == .string) {
-                self.pool.remove(&node.object);
-            }
-            self.unlink(node);
-            self.destroyUnlinkedNode(node);
-        }
+        self.destroyUnlinkedNode(node);
         cursor = next;
     }
-
-    // 3. Update collection stats and next threshold.
-    self.collections += 1;
-    self.next_gc_bytes = @max(self.min_threshold, self.bytes_allocated *| self.growth_factor);
 }
 
-fn allocImpl(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment) Gc.Error!*GcObject {
-    const self = from(ctx);
-    const node = try self.allocUnlinkedNode(.object, size, alignment);
-    self.link(node);
-    return &node.object;
+inline fn linkYoung(self: *Tracing, node: *Node) void {
+    node.next = self.young_head;
+    self.young_head = node;
+    self.live_objects += 1;
+    self.bytes_allocated += nodeTotalSize(node);
 }
 
-fn refImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) Gc.Error!void {
-    const o = owner orelse return;
-    const self = from(ctx);
-    const owner_node = nodeFromObject(o);
-    const entry = try owner_node.edges.getOrPut(self.gpa, target);
+inline fn reclaimDeadNode(self: *Tracing, node: *Node) void {
+    if (node.object.head.kind == .string) {
+        self.pool.remove(&node.object);
+    }
+    const total_size = nodeTotalSize(node);
+    self.live_objects -= 1;
+    self.bytes_allocated -= total_size;
+    self.destroyUnlinkedNode(node);
+}
+
+fn addEdge(self: *Tracing, owner_node: *Node, target: *GcObject) Gc.Error!void {
+    var flags = readFlags(&owner_node.object);
+    if (!flags.edges_is_map) {
+        const len: usize = flags.inline_len;
+        if (len < inline_edge_cap) {
+            owner_node.edges.inlined[len] = target;
+            flags.inline_len = @intCast(len + 1);
+            writeFlags(&owner_node.object, flags);
+            return;
+        }
+
+        // Spill 4 inline edges + new target into a heap EdgeMap atomically.
+        const map = try self.gpa.create(EdgeMap);
+        errdefer self.gpa.destroy(map);
+        map.* = .empty;
+        errdefer map.deinit(self.gpa);
+        try map.ensureTotalCapacity(self.gpa, 8);
+        for (owner_node.edges.inlined[0..inline_edge_cap]) |existing| {
+            const gop = map.getOrPutAssumeCapacity(existing);
+            if (gop.found_existing) {
+                gop.value_ptr.* += 1;
+            } else {
+                gop.value_ptr.* = 1;
+            }
+        }
+        const gop = map.getOrPutAssumeCapacity(target);
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+        } else {
+            gop.value_ptr.* = 1;
+        }
+        owner_node.edges = .{ .map_ptr = map };
+        flags.edges_is_map = true;
+        flags.inline_len = 0;
+        writeFlags(&owner_node.object, flags);
+        return;
+    }
+
+    const entry = try owner_node.edges.map_ptr.getOrPut(self.gpa, target);
     if (entry.found_existing) {
         entry.value_ptr.* += 1;
     } else {
@@ -246,21 +297,288 @@ fn refImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) Gc.Error!void 
     }
 }
 
-fn derefImpl(_: *anyopaque, owner: ?*GcObject, target: *GcObject) void {
-    const o = owner orelse return;
-    const owner_node = nodeFromObject(o);
-    const entry = owner_node.edges.getEntry(target).?;
+fn removeEdge(owner_node: *Node, target: *GcObject) void {
+    var flags = readFlags(&owner_node.object);
+    if (!flags.edges_is_map) {
+        const len: usize = flags.inline_len;
+        std.debug.assert(len > 0);
+        for (0..len) |i| {
+            if (owner_node.edges.inlined[i] == target) {
+                const last = len - 1;
+                owner_node.edges.inlined[i] = owner_node.edges.inlined[last];
+                flags.inline_len = @intCast(last);
+                writeFlags(&owner_node.object, flags);
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    const entry = owner_node.edges.map_ptr.getEntry(target).?;
     if (entry.value_ptr.* > 1) {
         entry.value_ptr.* -= 1;
     } else {
-        owner_node.edges.removeByPtr(entry.key_ptr);
+        owner_node.edges.map_ptr.removeByPtr(entry.key_ptr);
     }
+}
+
+const MarkState = struct {
+    buf: [gray_stack_cap]*Node = undefined,
+    len: usize = 0,
+    overflow: bool = false,
+    minor_only: bool,
+
+    inline fn markObject(self: *MarkState, target: *GcObject) void {
+        var flags = readFlags(target);
+        if (self.minor_only and flags.is_old) return;
+        if (flags.marked) return;
+        flags.marked = true;
+
+        // Fast path for leaf objects (strings, tables, native methods, empty objects):
+        // avoid `nodeFromObject` and stack push/pop completely.
+        if (!flags.edges_is_map and flags.inline_len == 0) {
+            writeFlags(target, flags);
+            return;
+        }
+
+        if (self.len < gray_stack_cap) {
+            writeFlags(target, flags);
+            self.buf[self.len] = nodeFromObject(target);
+            self.len += 1;
+        } else {
+            flags.overflow = true;
+            writeFlags(target, flags);
+            self.overflow = true;
+        }
+    }
+
+    fn markChildren(self: *MarkState, owner: *Node) void {
+        const flags = readFlags(&owner.object);
+        if (!flags.edges_is_map) {
+            const len: usize = flags.inline_len;
+            for (owner.edges.inlined[0..len]) |target| {
+                self.markObject(target);
+            }
+            return;
+        }
+
+        var it = owner.edges.map_ptr.keyIterator();
+        while (it.next()) |target_ptr| {
+            self.markObject(target_ptr.*);
+        }
+    }
+
+    fn refillFromList(self: *MarkState, head: ?*Node) void {
+        var cursor = head;
+        while (cursor) |node| {
+            var flags = readFlags(&node.object);
+            if (flags.overflow) {
+                if (self.len < gray_stack_cap) {
+                    flags.overflow = false;
+                    writeFlags(&node.object, flags);
+                    self.buf[self.len] = node;
+                    self.len += 1;
+                } else {
+                    self.overflow = true;
+                    return;
+                }
+            }
+            cursor = node.next;
+        }
+    }
+
+    fn drain(self: *MarkState, young_head: ?*Node, old_head: ?*Node) void {
+        while (true) {
+            while (self.len > 0) {
+                self.len -= 1;
+                self.markChildren(self.buf[self.len]);
+            }
+            if (!self.overflow) break;
+            self.overflow = false;
+            self.refillFromList(young_head);
+            if (!self.minor_only) {
+                self.refillFromList(old_head);
+            }
+        }
+    }
+};
+
+fn compactAndMarkRoots(self: *Tracing, mark: *MarkState) void {
+    var w: usize = 0;
+    for (self.roots.items) |target| {
+        if (readWord(target).root_count > 0) {
+            self.roots.items[w] = target;
+            w += 1;
+            mark.markObject(target);
+        } else {
+            var flags = readFlags(target);
+            flags.in_roots = false;
+            writeFlags(target, flags);
+        }
+    }
+    self.roots.shrinkRetainingCapacity(w);
+}
+
+fn collectMinor(self: *Tracing) void {
+    var mark: MarkState = .{ .minor_only = true };
+
+    // 1. Mark reachable Young objects from live roots and the Old -> Young remembered set.
+    self.compactAndMarkRoots(&mark);
+
+    for (self.remembered.items) |old_node| {
+        var word = readWord(&old_node.object);
+        word.in_remembered = false;
+        writeWord(&old_node.object, word);
+        mark.markChildren(old_node);
+    }
+    self.remembered.clearRetainingCapacity();
+
+    mark.drain(self.young_head, self.old_head);
+
+    // 2. Sweep Young list; promote all Young survivors to Old (leaving Young empty so
+    //    no Old -> Young edges exist after Minor GC).
+    var cursor = self.young_head;
+    self.young_head = null;
+    while (cursor) |node| {
+        const next = node.next;
+        var flags = readFlags(&node.object);
+        if (flags.marked) {
+            flags.marked = false;
+            flags.is_old = true;
+            writeFlags(&node.object, flags);
+            node.next = self.old_head;
+            self.old_head = node;
+            self.old_bytes += nodeTotalSize(node);
+        } else {
+            self.reclaimDeadNode(node);
+        }
+        cursor = next;
+    }
+
+    // 3. Update collection stats and next threshold.
+    self.collections += 1;
+    self.minor_collections += 1;
+    self.next_gc_bytes = @max(self.min_threshold, self.bytes_allocated *| self.growth_factor);
+}
+
+fn collectMajor(self: *Tracing) void {
+    var mark: MarkState = .{ .minor_only = false };
+
+    // 1. Clear remembered set (Major GC traces both generations and promotes all survivors).
+    for (self.remembered.items) |old_node| {
+        var word = readWord(&old_node.object);
+        word.in_remembered = false;
+        writeWord(&old_node.object, word);
+    }
+    self.remembered.clearRetainingCapacity();
+
+    // 2. Mark entire reachable graph across both generations.
+    self.compactAndMarkRoots(&mark);
+    mark.drain(self.young_head, self.old_head);
+
+    // 3. Sweep Old list in place.
+    var prev_ptr: *?*Node = &self.old_head;
+    while (prev_ptr.*) |node| {
+        var flags = readFlags(&node.object);
+        if (flags.marked) {
+            flags.marked = false;
+            writeFlags(&node.object, flags);
+            prev_ptr = &node.next;
+        } else {
+            prev_ptr.* = node.next;
+            self.old_bytes -= nodeTotalSize(node);
+            self.reclaimDeadNode(node);
+        }
+    }
+
+    // 4. Sweep Young list and promote surviving Young objects into Old.
+    var cursor = self.young_head;
+    self.young_head = null;
+    while (cursor) |node| {
+        const next = node.next;
+        var flags = readFlags(&node.object);
+        if (flags.marked) {
+            flags.marked = false;
+            flags.is_old = true;
+            writeFlags(&node.object, flags);
+            node.next = self.old_head;
+            self.old_head = node;
+            self.old_bytes += nodeTotalSize(node);
+        } else {
+            self.reclaimDeadNode(node);
+        }
+        cursor = next;
+    }
+
+    // 5. Update collection stats and next thresholds.
+    self.collections += 1;
+    self.major_collections += 1;
+    self.next_gc_bytes = @max(self.min_threshold, self.bytes_allocated *| self.growth_factor);
+    self.next_major_bytes = @max(
+        self.min_threshold *| self.growth_factor,
+        self.old_bytes *| self.growth_factor,
+    );
+}
+
+fn allocImpl(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment) Gc.Error!*GcObject {
+    const self = from(ctx);
+    const node = try self.allocUnlinkedNode(.object, size, alignment);
+    self.linkYoung(node);
+    return &node.object;
+}
+
+fn refImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) Gc.Error!void {
+    const o = owner orelse return;
+    const self = from(ctx);
+    if (o == &self.root_object) {
+        var flags = readFlags(target);
+        if (!flags.in_roots) {
+            try self.roots.append(self.gpa, target);
+            flags.in_roots = true;
+            writeFlags(target, flags);
+        }
+        var word = readWord(target);
+        std.debug.assert(word.root_count < std.math.maxInt(u32));
+        word.root_count += 1;
+        writeWord(target, word);
+        return;
+    }
+
+    const owner_node = nodeFromObject(o);
+    const owner_flags = readFlags(o);
+    const target_flags = readFlags(target);
+    if (owner_flags.is_old and !target_flags.is_old) {
+        var owner_word = readWord(o);
+        if (!owner_word.in_remembered) {
+            try self.remembered.append(self.gpa, owner_node);
+            owner_word.in_remembered = true;
+            writeWord(o, owner_word);
+        }
+    }
+    try self.addEdge(owner_node, target);
+}
+
+fn derefImpl(ctx: *anyopaque, owner: ?*GcObject, target: *GcObject) void {
+    const o = owner orelse return;
+    const self = from(ctx);
+    if (o == &self.root_object) {
+        var word = readWord(target);
+        std.debug.assert(word.root_count > 0);
+        word.root_count -= 1;
+        writeWord(target, word);
+        return;
+    }
+    removeEdge(nodeFromObject(o), target);
 }
 
 fn safepointImpl(ctx: *anyopaque) Gc.Error!Gc.Guard {
     const self = from(ctx);
     if (self.safepoint_depth == 0 and self.bytes_allocated >= self.next_gc_bytes) {
-        self.collectNow();
+        if (self.old_bytes >= self.next_major_bytes) {
+            self.collectMajor();
+        } else {
+            self.collectMinor();
+        }
     }
     self.safepoint_depth += 1;
     return .{ .ctx = ctx, .release = leaveSafepoint };
@@ -276,12 +594,12 @@ fn copyImpl(ctx: *anyopaque, src: *GcObject) Gc.Error!*GcObject {
     const self = from(ctx);
     const node = try self.allocUnlinkedNode(src.head.kind, src.head.size, src.head.payloadAlignment());
     @memcpy(node.object.bytes(), src.bytes());
-    self.link(node);
+    self.linkYoung(node);
     return &node.object;
 }
 
 fn collectImpl(ctx: *anyopaque) Gc.Error!void {
-    from(ctx).collectNow();
+    from(ctx).collectMajor();
 }
 
 fn lookupStringImpl(ctx: *anyopaque, bytes: []const u8) ?*GcObject {
@@ -298,7 +616,7 @@ fn internStringImpl(ctx: *anyopaque, bytes: []const u8) Gc.Error!*GcObject {
     @memcpy(node.object.bytes(), bytes);
     const canonical = try self.pool.intern(self.gpa, &node.object);
     std.debug.assert(canonical == &node.object);
-    self.link(node);
+    self.linkYoung(node);
     return &node.object;
 }
 
@@ -469,6 +787,146 @@ test "copy clones payload bytes without copying outgoing edges" {
     try testing.expectEqualStrings("wxyz", dst.bytes());
 
     g.deref(g.root, dst);
+    try g.collect();
+    try testing.expectEqual(@as(usize, 0), tr.live_objects);
+}
+
+test "inline edges handle 0..4 edges with duplicates and spill cleanly to map on 5th edge" {
+    var tr = Tracing.init(testing.allocator, .{});
+    defer tr.deinit();
+    const g = tr.gc();
+
+    const owner = try g.alloc(8, .@"8");
+    try g.ref(g.root, owner);
+
+    var children: [6]*GcObject = undefined;
+    for (&children) |*c| c.* = try g.alloc(8, .@"8");
+
+    // 4 inline edges including a duplicate: stays in inline mode (no heap map).
+    try g.ref(owner, children[0]);
+    try g.ref(owner, children[0]);
+    try g.ref(owner, children[1]);
+    try g.ref(owner, children[2]);
+    try testing.expect(!readFlags(owner).edges_is_map);
+    try testing.expectEqual(@as(u3, 4), readFlags(owner).inline_len);
+
+    // Removing one duplicate still keeps children[0] reachable in inline mode.
+    g.deref(owner, children[0]);
+    try testing.expectEqual(@as(u3, 3), readFlags(owner).inline_len);
+    try g.ref(owner, children[3]);
+    try testing.expect(!readFlags(owner).edges_is_map);
+
+    // 5th edge spills to heap map and preserves all existing edges.
+    try g.ref(owner, children[4]);
+    try testing.expect(readFlags(owner).edges_is_map);
+    try g.ref(owner, children[5]);
+
+    try g.collect();
+    try testing.expectEqual(@as(usize, 7), tr.live_objects);
+
+    g.deref(owner, children[5]);
+    try g.collect();
+    try testing.expectEqual(@as(usize, 6), tr.live_objects);
+
+    g.deref(g.root, owner);
+    try g.collect();
+    try testing.expectEqual(@as(usize, 0), tr.live_objects);
+}
+
+test "root_count deduplicates repeated root transitions and compacts lazily on collect" {
+    var tr = Tracing.init(testing.allocator, .{});
+    defer tr.deinit();
+    const g = tr.gc();
+
+    const obj = try g.alloc(8, .@"8");
+    try g.ref(g.root, obj);
+    try g.ref(g.root, obj);
+    g.deref(g.root, obj);
+    g.deref(g.root, obj);
+    // Re-rooting before collection reuses the existing roots slot without duplicating.
+    try g.ref(g.root, obj);
+    try testing.expectEqual(@as(usize, 1), tr.roots.items.len);
+    try testing.expectEqual(@as(u32, 1), readWord(obj).root_count);
+
+    try g.collect();
+    try testing.expectEqual(@as(usize, 1), tr.live_objects);
+    try testing.expectEqual(@as(usize, 1), tr.roots.items.len);
+
+    g.deref(g.root, obj);
+    try g.collect();
+    try testing.expectEqual(@as(usize, 0), tr.live_objects);
+    try testing.expectEqual(@as(usize, 0), tr.roots.items.len);
+}
+
+test "generational write barrier preserves Old -> Young subgraphs during Minor GC and reclaims Old cycles on Major GC" {
+    var tr = Tracing.init(testing.allocator, .{ .initial_threshold = 256, .growth_factor = 2 });
+    defer tr.deinit();
+    const g = tr.gc();
+
+    // Promote `old_parent` into Old generation via a Minor GC at safepoint.
+    const old_parent = try g.alloc(300, .@"8");
+    try g.ref(g.root, old_parent);
+    {
+        const guard = try g.safepoint();
+        defer guard.deinit();
+    }
+    try testing.expectEqual(@as(usize, 1), tr.minor_collections);
+    try testing.expectEqual(@as(usize, 0), tr.major_collections);
+    try testing.expect(readFlags(old_parent).is_old);
+
+    // Attach a Young subgraph (`young_child -> young_leaf`) to `old_parent`, plus Young garbage.
+    const young_child = try g.alloc(300, .@"8");
+    const young_leaf = try g.alloc(64, .@"8");
+    try g.ref(young_child, young_leaf);
+    try g.ref(old_parent, young_child);
+    try testing.expect(readWord(old_parent).in_remembered);
+    _ = try g.alloc(300, .@"8"); // unreachable Young garbage
+
+    // Trigger another Minor GC: `young_child` & `young_leaf` must survive via remembered set; garbage swept.
+    {
+        const guard = try g.safepoint();
+        defer guard.deinit();
+    }
+    try testing.expectEqual(@as(usize, 2), tr.minor_collections);
+    try testing.expectEqual(@as(usize, 3), tr.live_objects);
+    try testing.expect(readFlags(young_child).is_old);
+    try testing.expect(readFlags(young_leaf).is_old);
+    try testing.expectEqual(@as(usize, 0), tr.remembered.items.len);
+
+    // Create an unreachable Old cycle and verify automatic Major GC reclaims it once old_bytes >= next_major_bytes.
+    try g.ref(young_leaf, old_parent);
+    g.deref(g.root, old_parent);
+    _ = try g.alloc(2048, .@"8"); // push bytes_allocated past next_gc_bytes while old_bytes >= next_major_bytes
+    {
+        const guard = try g.safepoint();
+        defer guard.deinit();
+    }
+    try testing.expectEqual(@as(usize, 1), tr.major_collections);
+    try testing.expectEqual(@as(usize, 0), tr.live_objects);
+    try testing.expectEqual(@as(usize, 0), tr.old_bytes);
+}
+
+test "wide fan-out triggers mark-stack overflow fallback without heap allocation" {
+    var tr = Tracing.init(testing.allocator, .{});
+    defer tr.deinit();
+    const g = tr.gc();
+
+    // Create > gray_stack_cap non-leaf children under one root parent so `gray_buf` overflows.
+    const fanout = gray_stack_cap + 256;
+    const hub = try g.alloc(8, .@"8");
+    try g.ref(g.root, hub);
+
+    for (0..fanout) |_| {
+        const mid = try g.alloc(8, .@"8");
+        const leaf = try g.alloc(8, .@"8");
+        try g.ref(mid, leaf);
+        try g.ref(hub, mid);
+    }
+
+    try g.collect();
+    try testing.expectEqual(@as(usize, 1 + fanout * 2), tr.live_objects);
+
+    g.deref(g.root, hub);
     try g.collect();
     try testing.expectEqual(@as(usize, 0), tr.live_objects);
 }
