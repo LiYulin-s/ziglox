@@ -4,8 +4,14 @@ A Lox implementation in Zig: tokenizer → parser → register bytecode compiler
 Smalltalk-style message-sending VM, with interchangeable reference-counting and
 tracing garbage collectors.
 
-The full official [Crafting Interpreters test suite](https://github.com/munificent/craftinginterpreters/tree/master/test)
-passes under both collectors: 241 files, 189 executed, 52 compile-error cases.
+241 cases from the official [Crafting Interpreters test suite](https://github.com/munificent/craftinginterpreters/tree/master/test)
+(out of 265 files under `tests/lox/`, skipping `benchmark/`, `expressions/`,
+`scanning/`, and five clox byte-width `limit/` cases while keeping
+`limit/stack_overflow.lox`), plus the ZigLox extension suite under `tests/ext/`,
+pass under both collectors. The suite runner (`tests/lox_suite.zig`) verifies
+compile/runtime pass-or-fail phase and captured `stdout` rather than exact
+Crafting Interpreters error messages or line numbers; exact `Machine.Error`
+variants are covered by Zig unit tests in `lib/vm/tests.zig`.
 
 ## Requirements
 
@@ -44,7 +50,8 @@ zig build pressure             # tests/pressure workloads, with timing compariso
 ```
 
 The suite runner accepts `--no-trace` to disable the trace fast path for A/B
-comparisons, and `--pressure`/`--bench` to select the other corpora directly.
+comparisons, `--ext` to run only `tests/ext/*.lox`, and `--pressure`/`--bench`
+to select the other corpora directly.
 
 ## Layout
 
@@ -73,14 +80,34 @@ comparisons, and `--pressure`/`--bench` to select the other corpora directly.
 - **Trace side channel.** `Trace` indexes a side table by `(func_id, pc)` and
   keeps up to four overload-chain entries per send site before degrading to
   megamorphic. It never mutates compiled bytecode. `JitBlock` defines a
-  GC-free C-ABI entry boundary; this repository exercises it from tests but
-  does not include a native code generator.
+  GC-free C-ABI entry boundary with a five-state `ExitReason` protocol; this
+  repository exercises it from tests and does not yet wire a native code
+  generator into the VM (`build.zig` exposes a standalone `mir` build step).
 
 ## Scope
 
-Single-script execution only: no REPL and no module loader. The language is
-standard Lox (classes, closures, inheritance, `super`, `this`) with the
-`System.show` / `System.clock` built-ins described in `lib/vm/Machine.zig`.
+Script execution (no REPL) covering standard Lox (classes, closures,
+inheritance, `super`, `this`) plus ZigLox extensions:
+
+- **Modules & metaprogramming.** `import(path)` with isolated `Module` scopes,
+  relative resolution, and cycle detection (`src/main.zig` installs
+  `Loader.Filesystem`); `eval`, `Object.instance_eval`, and `Class.class_eval`.
+- **Core types & dispatch.** 64-bit `Integer` literals (`1i`), `:symbol`
+  literals, `method_missing`, `Object.print`, `System.show` / `System.clock`
+  (defined in `lib/vm/builtins.zig`), and built-in core classes exposed in
+  global scope.
+- **Known semantics & lifecycle notes.**
+  - Direct unqualified global calls `f(args)` lower to sending selector `f` to
+    the global object *after* evaluating arguments (so `Object` methods and
+    global `method_missing` work uniformly), whereas `(f)(args)` evaluates `f`
+    before arguments; this intentionally diverges from standard Lox if argument
+    expressions reassign `f`.
+  - Linked `Unit`s (including dynamic `eval` / `instance_eval` / `class_eval`)
+    stay owned by `Environment` until `Environment.deinit()` so escaped
+    closures remain valid; long-lived embedding hosts should bound dynamic code
+    generation per environment.
+  - `Refcount.collect()` is a no-op; reference cycles are reclaimed on
+    `Refcount.deinit()`.
 
 ## License
 

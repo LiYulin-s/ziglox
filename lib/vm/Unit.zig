@@ -1,8 +1,12 @@
 //! Self-contained linked execution unit (`Unit`) for a Lox script or imported module.
 //!
 //! Deep-copies bytecode streams and upvalue descriptors into an internal arena,
-//! pre-decodes `Symbols` into target `Environment.symbols`, materializes and roots
+//! pre-decodes `Symbols` into target `Environment.symbols` (sharing `Environment.symbols.resolved`
+//! directly when compiled against the same pool), materializes and roots
 //! constant pool slots in `gc.root`, and retains the unit's `global_object`.
+//!
+//! Linked units remain owned by `Environment` until `Environment.deinit()` so
+//! closures escaping from scripts, modules, or dynamic `eval` remain valid.
 
 const std = @import("std");
 const bytecode = @import("../bytecode.zig");
@@ -39,7 +43,9 @@ source_dir: ?[]const u8,
 script_code: []const Bytecode,
 script_regs: usize,
 functions: []const Function,
-sym_map: []const Symbols.ResolvedSymbol,
+/// Per-unit symbol translation table when linked from an external `Symbols` pool;
+/// `null` when compiled directly against `Environment.symbols` (uses `env.symbols.resolved`).
+sym_map: ?[]const Symbols.ResolvedSymbol = null,
 constants: []Value,
 raw_consts: []RawValue,
 materialized_consts: usize = 0,
@@ -54,6 +60,11 @@ pub inline fn trace(self: *Unit) ?*Trace {
     if (self.external_trace) |ext| return ext;
     if (self.owned_trace) |*owned| return owned;
     return null;
+}
+
+pub inline fn resolveSymbol(self: *const Unit, env_symbols: *const Symbols, sym: Symbol) Symbols.ResolvedSymbol {
+    if (self.sym_map) |m| return m[sym];
+    return env_symbols.resolved.items[sym];
 }
 
 pub fn link(
@@ -80,7 +91,10 @@ pub fn link(
     else
         null;
 
-    const sym_map = try env_symbols.resolvePool(gpa, a, source_symbols);
+    const sym_map: ?[]const Symbols.ResolvedSymbol = if (env_symbols == source_symbols) blk: {
+        try env_symbols.syncResolved(gpa);
+        break :blk null;
+    } else try env_symbols.resolvePool(gpa, a, source_symbols);
     const script_code = try a.dupe(Bytecode, artifact.code);
     const script_regs = Frame.maxRegisterCount(script_code, min_script_regs);
 
@@ -89,7 +103,7 @@ pub fn link(
         const fn_code = try a.dupe(Bytecode, f.code);
         const fn_upvalues = try a.dupe(Compiler.UpvalueDesc, f.upvalues);
         functions[i] = .{
-            .name = sym_map[f.name].id,
+            .name = if (sym_map) |m| m[f.name].id else f.name,
             .arity = f.arity,
             .reg_count = Frame.maxRegisterCount(fn_code, f.arity + 1),
             .upvalues = fn_upvalues,
@@ -128,7 +142,7 @@ pub fn link(
             .boolean => |b| .{ .boolean = b },
             .integer => |n| .{ .integer = n },
             .number => |n| .{ .number = n },
-            .symbol => |sym| .{ .symbol = sym_map[sym].id },
+            .symbol => |sym| .{ .symbol = if (sym_map) |m| m[sym].id else sym },
             .string => |bytes| blk: {
                 const s = try gc.internString(bytes);
                 errdefer gc.deref(null, s);

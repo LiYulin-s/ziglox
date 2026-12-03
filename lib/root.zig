@@ -26,6 +26,7 @@ test {
     _ = vm.Trace;
     _ = vm.object;
     _ = @import("vm/tests.zig");
+    _ = @import("vm/jit_tests.zig");
     _ = bytecode.Compiler;
     _ = @import("bytecode/tests.zig");
     _ = Symbols;

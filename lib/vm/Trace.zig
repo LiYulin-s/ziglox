@@ -103,13 +103,50 @@ pub const OverloadEntry = struct {
     hits: u64 = 0,
 };
 
-/// Exit status returned from a GC-free JIT block back to the VM interpreter.
+/// Exit status returned from a GC-free JIT block back to the VM interpreter:
+/// - `ok`: region completed; commit `live_out_mask` (RC-safe) and resume at `ctx.resume_pc`.
+/// - `deopt_guard`: speculative guard failed with no committed outputs; do NOT commit
+///   `live_out_mask`. Send-site stubs fall back to interpreting the current send once;
+///   function entries resume at `ctx.resume_pc`.
+/// - `need_alloc`: partial progress requires GC allocation; commit `live_out_mask`,
+///   run a GC safepoint, then resume at `ctx.resume_pc` (or fall back to the current
+///   send if `ctx.resume_pc == current_op_pc`).
+/// - `need_slowpath`: partial progress requires interpreter slowpath; commit `live_out_mask`,
+///   then resume at `ctx.resume_pc` (or fall back to the current send if
+///   `ctx.resume_pc == current_op_pc`).
+/// - `runtime_error`: block detected a runtime error; do NOT commit `live_out_mask` or
+///   update `frame.ip`, and propagate `ctx.runtime_error` (or `JitRuntimeError`) as a VM error.
 pub const ExitReason = enum(u32) {
     ok = 0,
     deopt_guard = 1,
     need_alloc = 2,
     need_slowpath = 3,
     runtime_error = 4,
+
+    pub fn fromCode(code: u32) ?ExitReason {
+        return switch (code) {
+            0 => .ok,
+            1 => .deopt_guard,
+            2 => .need_alloc,
+            3 => .need_slowpath,
+            4 => .runtime_error,
+            else => null,
+        };
+    }
+};
+
+/// Optional C-ABI runtime error code carried on `JitExecCtx` when exiting with `.runtime_error`.
+pub const RuntimeError = enum(u32) {
+    none = 0,
+    invalid_operand = 1,
+    division_by_zero = 2,
+    not_callable = 3,
+    arity_mismatch = 4,
+    undefined_variable = 5,
+    undefined_property = 6,
+    superclass_must_be_class = 7,
+    stack_overflow = 8,
+    _,
 };
 
 /// Single C-ABI execution context shared across `VM -> JIT -> VM`.
@@ -121,6 +158,7 @@ pub const JitExecCtx = extern struct {
     bump_end: ?[*]u8 = null,
     resume_pc: u32 = 0,
     exit_reason: ExitReason = .ok,
+    runtime_error: RuntimeError = .none,
 };
 
 /// The sole C-ABI entry signature for injected JIT blocks.

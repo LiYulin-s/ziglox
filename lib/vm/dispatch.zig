@@ -273,32 +273,35 @@ pub fn execSend(
         switch (selector.kind) {
             .getter => {
                 if (GcTable.get(inst.fields, selector.bare_id)) |field_val| {
-                    try vm.writeReg(dst_abs, field_val);
+                    const inst_class = inst.class;
                     if (site) |st| {
                         try caller_trace.?.record(st, .{
-                            .guard_class = inst.class,
+                            .guard_class = inst_class,
                             .class_epoch = env.class_epoch,
                             .target = .instance_field,
                         });
                     }
+                    try vm.writeReg(dst_abs, field_val);
                     return;
                 }
                 if (Class.lookupMethod(inst.class, selector.id)) |getter_method| {
                     return invokeMethod(vm, dst_abs, receiver, getter_method, args_start, argc);
                 }
                 if (Class.lookupMethod(inst.class, selector.bare_id)) |method_obj| {
+                    const inst_class = inst.class;
+                    const dispatch_epoch = env.class_epoch;
                     const bound = try BoundMethod.alloc(env.gc, receiver, method_obj);
                     errdefer env.gc.deref(null, bound);
-                    try vm.writeReg(dst_abs, .{ .heap = bound });
-                    env.gc.deref(null, bound);
                     if (site) |st| {
                         try caller_trace.?.record(st, .{
-                            .guard_class = inst.class,
-                            .class_epoch = env.class_epoch,
+                            .guard_class = inst_class,
+                            .class_epoch = dispatch_epoch,
                             .is_instance_method = true,
                             .target = .{ .method_getter = method_obj },
                         });
                     }
+                    try vm.writeReg(dst_abs, .{ .heap = bound });
+                    env.gc.deref(null, bound);
                     return;
                 }
                 if (try tryMethodMissing(vm, dst_abs, receiver, inst.class, .none, selector.id, args_start, argc)) {
@@ -311,16 +314,17 @@ pub fn execSend(
                 if (Class.lookupMethod(inst.class, selector.id)) |setter_method| {
                     return invokeMethod(vm, dst_abs, receiver, setter_method, args_start, argc);
                 }
+                const inst_class = inst.class;
                 const val = vm.regs.items[args_start];
                 try GcTable.put(env.gc, inst_obj, &inst.fields, selector.bare_id, val);
-                try vm.writeReg(dst_abs, val);
                 if (site) |st| {
                     try caller_trace.?.record(st, .{
-                        .guard_class = inst.class,
+                        .guard_class = inst_class,
                         .class_epoch = env.class_epoch,
                         .target = .instance_field,
                     });
                 }
+                try vm.writeReg(dst_abs, val);
                 return;
             },
             .plain => {
@@ -393,22 +397,30 @@ pub fn execSend(
             Trace.ArgKind.fromValue(vm.regs.items[args_start])
         else
             .any;
-        try invokeMethod(vm, dst_abs, receiver, method_obj, args_start, argc);
+        const dispatch_epoch = env.class_epoch;
+        const tag = obj.tagOf(method_obj);
+        const native_fn: ?*const anyopaque = if (tag == .native_method) method_obj.as(NativeMethod).func else null;
         if (site) |st| {
-            const target: Trace.Target = switch (obj.tagOf(method_obj)) {
+            const target_opt: ?Trace.Target = switch (tag) {
                 .closure => .{ .closure = method_obj },
-                .native_method => .{ .native_method = method_obj.as(NativeMethod).func },
-                else => return,
+                .native_method => .{ .native_method = native_fn.? },
+                else => null,
             };
-            try caller_trace.?.record(st, .{
-                .guard_class = cls,
-                .class_epoch = env.class_epoch,
-                .arg0_kind = arg0_kind,
-                .is_instance_method = is_instance,
-                .target = target,
-            });
+            if (target_opt) |target| {
+                try caller_trace.?.record(st, .{
+                    .guard_class = cls,
+                    .class_epoch = dispatch_epoch,
+                    .arg0_kind = arg0_kind,
+                    .is_instance_method = is_instance,
+                    .target = target,
+                });
+            }
         }
-        return;
+        return switch (tag) {
+            .closure => pushClosureCall(vm, dst_abs, receiver, method_obj, args_start, argc),
+            .native_method => invokeNativeFn(vm, dst_abs, receiver, native_fn.?, args_start, argc),
+            else => error.NotCallable,
+        };
     }
 
     if (selector.bare_id != Symbols.wellKnown(.method_missing)) {
@@ -477,31 +489,41 @@ pub fn execSendSuper(
     };
 
     if (selector.kind == .getter) {
+        const dispatch_epoch = env.class_epoch;
         const bound = try BoundMethod.alloc(env.gc, receiver, method_obj);
         errdefer env.gc.deref(null, bound);
-        try vm.writeReg(dst_abs, .{ .heap = bound });
-        env.gc.deref(null, bound);
         if (site) |st| {
             try caller_trace.?.record(st, .{
                 .guard_class = super_class,
-                .class_epoch = env.class_epoch,
+                .class_epoch = dispatch_epoch,
                 .target = .{ .method_getter = method_obj },
             });
         }
+        try vm.writeReg(dst_abs, .{ .heap = bound });
+        env.gc.deref(null, bound);
     } else {
-        try invokeMethod(vm, dst_abs, receiver, method_obj, args_start, argc);
+        const dispatch_epoch = env.class_epoch;
+        const tag = obj.tagOf(method_obj);
+        const native_fn: ?*const anyopaque = if (tag == .native_method) method_obj.as(NativeMethod).func else null;
         if (site) |st| {
-            const target: Trace.Target = switch (obj.tagOf(method_obj)) {
+            const target_opt: ?Trace.Target = switch (tag) {
                 .closure => .{ .closure = method_obj },
-                .native_method => .{ .native_method = method_obj.as(NativeMethod).func },
-                else => unreachable,
+                .native_method => .{ .native_method = native_fn.? },
+                else => null,
             };
-            try caller_trace.?.record(st, .{
-                .guard_class = super_class,
-                .class_epoch = env.class_epoch,
-                .target = target,
-            });
+            if (target_opt) |target| {
+                try caller_trace.?.record(st, .{
+                    .guard_class = super_class,
+                    .class_epoch = dispatch_epoch,
+                    .target = target,
+                });
+            }
         }
+        return switch (tag) {
+            .closure => pushClosureCall(vm, dst_abs, receiver, method_obj, args_start, argc),
+            .native_method => invokeNativeFn(vm, dst_abs, receiver, native_fn.?, args_start, argc),
+            else => error.NotCallable,
+        };
     }
 }
 
@@ -527,7 +549,6 @@ pub fn execCall(
         .closure => {
             const cl = callee_obj.as(Closure);
             const key = Unit.closureKey(cl.unit_id, cl.func_index);
-            try pushClosureCall(vm, dst_abs, callee, callee_obj, args_start, argc);
             if (site) |st| {
                 try caller_trace.?.record(st, .{
                     .guard_class = env.builtinClass(.closure),
@@ -535,40 +556,45 @@ pub fn execCall(
                     .target = .{ .closure_func = key },
                 });
             }
+            try pushClosureCall(vm, dst_abs, callee, callee_obj, args_start, argc);
         },
         .bound_method => {
             const bm = callee_obj.as(BoundMethod);
-            try invokeMethod(vm, dst_abs, bm.receiver.toValue(), bm.method, args_start, argc);
+            const recv = bm.receiver.toValue();
+            const method = bm.method;
             if (site) |st| {
                 try caller_trace.?.record(st, .{
-                    .guard_class = bm.method,
+                    .guard_class = method,
                     .class_epoch = env.class_epoch,
-                    .target = .{ .bound_target = bm.method },
+                    .target = .{ .bound_target = method },
                 });
             }
+            try invokeMethod(vm, dst_abs, recv, method, args_start, argc);
         },
         .native_method => {
             try invokeNative(vm, dst_abs, .nil, callee_obj, args_start, argc);
         },
         .class => {
+            const init_method = Class.lookupMethod(callee_obj, Symbols.wellKnown(.init));
+            const dispatch_epoch = env.class_epoch;
+            if (init_method == null and argc != 0) return error.ArityMismatch;
+
             const inst_obj = try Instance.alloc(env.gc, callee_obj);
             errdefer env.gc.deref(null, inst_obj);
 
-            const init_method = Class.lookupMethod(callee_obj, Symbols.wellKnown(.init));
+            if (site) |st| {
+                try caller_trace.?.record(st, .{
+                    .guard_class = callee_obj,
+                    .class_epoch = dispatch_epoch,
+                    .target = .{ .constructor = .{ .init_method = init_method } },
+                });
+            }
             if (init_method) |im| {
                 try invokeMethod(vm, dst_abs, .{ .heap = inst_obj }, im, args_start, argc);
                 env.gc.deref(null, inst_obj);
             } else {
-                if (argc != 0) return error.ArityMismatch;
                 try vm.writeReg(dst_abs, .{ .heap = inst_obj });
                 env.gc.deref(null, inst_obj);
-            }
-            if (site) |st| {
-                try caller_trace.?.record(st, .{
-                    .guard_class = callee_obj,
-                    .class_epoch = env.class_epoch,
-                    .target = .{ .constructor = .{ .init_method = init_method } },
-                });
             }
         },
         .instance => {
@@ -623,7 +649,6 @@ fn invokeMethodMissing(
 
             const func_id: u32 = cl.func_index + 1;
             const target_trace = target_unit.trace();
-            if (target_trace) |t| t.recordFuncCall(func_id);
 
             const new_base = vm.regs.items.len;
             try vm.pushFrame(.{
@@ -635,6 +660,7 @@ fn invokeMethodMissing(
                 .closure = mm_method,
                 .return_dst = dst_abs,
             });
+            if (target_trace) |t| t.recordFuncCall(func_id);
 
             try vm.writeReg(new_base, receiver);
             try vm.writeReg(new_base + 1, sel_val);
@@ -646,7 +672,7 @@ fn invokeMethodMissing(
             if (target_trace) |t| {
                 if (t.functionProfile(func_id).jit_block) |block| {
                     if (block.meta.class_epoch == env.class_epoch) {
-                        _ = try vm.tryInvokeJitBlock(block, vm.frames.items.len - 1, target_unit.raw_consts);
+                        _ = try vm.tryInvokeJitBlock(block, vm.frames.items.len - 1, target_unit.raw_consts, null);
                     }
                 }
             }
@@ -706,7 +732,6 @@ fn pushClosureCall(
 
     const func_id: u32 = cl.func_index + 1;
     const target_trace = target_unit.trace();
-    if (target_trace) |t| t.recordFuncCall(func_id);
 
     const new_base = vm.regs.items.len;
     try vm.pushFrame(.{
@@ -718,6 +743,7 @@ fn pushClosureCall(
         .closure = closure_obj,
         .return_dst = dst_abs,
     });
+    if (target_trace) |t| t.recordFuncCall(func_id);
 
     try vm.writeReg(new_base, receiver);
     for (0..argc) |i| {
@@ -729,7 +755,7 @@ fn pushClosureCall(
     if (target_trace) |t| {
         if (t.functionProfile(func_id).jit_block) |block| {
             if (block.meta.class_epoch == env.class_epoch) {
-                _ = try vm.tryInvokeJitBlock(block, vm.frames.items.len - 1, target_unit.raw_consts);
+                _ = try vm.tryInvokeJitBlock(block, vm.frames.items.len - 1, target_unit.raw_consts, null);
             }
         }
     }

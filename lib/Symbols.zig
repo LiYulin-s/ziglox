@@ -164,6 +164,8 @@ const PrefixedAdapter = struct {
 spellings: std.ArrayList([]const u8) = .empty,
 by_spelling: std.StringHashMapUnmanaged(Symbol) = .empty,
 owned_bytes: std.ArrayList([]u8) = .empty,
+/// Lazily synchronized self-resolved selector entries shared by same-pool `Unit`s.
+resolved: std.ArrayList(ResolvedSymbol) = .empty,
 
 /// Returns a pool preloaded with every fixed-ID operator and well-known symbol.
 pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Symbols {
@@ -190,6 +192,7 @@ pub fn deinit(self: *Symbols, gpa: std.mem.Allocator) void {
     self.by_spelling.deinit(gpa);
     for (self.owned_bytes.items) |buf| gpa.free(buf);
     self.owned_bytes.deinit(gpa);
+    self.resolved.deinit(gpa);
 }
 
 pub inline fn op(b: Builtin) Symbol {
@@ -271,6 +274,30 @@ pub fn internPrefixed(
     @memcpy(heap_buf[0..p.len], p);
     @memcpy(heap_buf[p.len..total], base_spelling);
     return self.intern(gpa, heap_buf);
+}
+
+/// Synchronizes `self.resolved` up to `self.count()` so same-pool `Unit`s can
+/// share pre-decoded selector metadata without duplicating an O(|symbols|) map per unit.
+pub fn syncResolved(self: *Symbols, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+    var i = self.resolved.items.len;
+    while (i < self.spellings.items.len) : (i += 1) {
+        const s: Symbol = @intCast(i);
+        const entry: ResolvedSymbol = if (s < reserved_count)
+            .{ .kind = .plain, .id = s, .bare_id = s }
+        else blk: {
+            const sp = self.spellings.items[i];
+            if (sp.len > 0 and sp[0] == getter_prefix[0]) {
+                const bare_id = try self.intern(gpa, sp[1..]);
+                break :blk .{ .kind = .getter, .id = s, .bare_id = bare_id };
+            } else if (sp.len > 0 and sp[0] == setter_prefix[0]) {
+                const bare_id = try self.intern(gpa, sp[1..]);
+                break :blk .{ .kind = .setter, .id = s, .bare_id = bare_id };
+            } else {
+                break :blk .{ .kind = .plain, .id = s, .bare_id = s };
+            }
+        };
+        try self.resolved.append(gpa, entry);
+    }
 }
 
 /// Pre-decodes and maps `source_pool` `Symbol` IDs into `self`'s `ResolvedSymbol` entries.

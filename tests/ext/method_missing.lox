@@ -25,3 +25,34 @@ print p.real(); // expect: real:P
 print p.ghost(); // expect: P:ghost|base:missing
 print p.prop; // expect: getter-hit
 print p(); // expect: call-hit
+
+class Calc {
+  method_missing(sym, a, b) {
+    if (sym == :add) return a + b;
+    if (sym == :mul) return a * b;
+    return sym;
+  }
+}
+var c = Calc();
+print c.add(3, 4); // expect: 7
+print c.mul(3, 4); // expect: 12
+print c.unknown(1, 2); // expect: :unknown
+
+// Self-replacing method_missing closure must stay rooted across class_eval and GC.
+class DynamicProxy {}
+var mm_replacement = "method_missing(sym) { return 0; }";
+DynamicProxy.class_eval("
+  var secret = 99;
+  method_missing(sym) {
+    DynamicProxy.class_eval(mm_replacement);
+    var i = 0;
+    var s = :a.toString();
+    while (i < 120) {
+      s = s + :x.toString();
+      i = i + 1;
+    }
+    return secret;
+  }
+");
+print DynamicProxy().ghost(); // expect: 99
+print DynamicProxy().ghost(); // expect: 0

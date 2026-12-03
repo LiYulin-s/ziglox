@@ -1,7 +1,12 @@
 // nontest
 var math = import("../math");
+var math_path = "../math";
 
 fun compute(n) {
   var c = math.Counter(math.addOffset(n));
   return c.inc();
+}
+
+fun evalRelative() {
+  return eval("compute(10) + import(math_path).addOffset(1)");
 }

@@ -1,7 +1,16 @@
 // ZigLox extension: eval, Object.instance_eval, and Class.class_eval.
+print eval(""); // expect: nil
 print eval("1 + 2 * 3"); // expect: 7
-eval("var dyn = 40;");
-print dyn + 2; // expect: 42
+print eval("var dyn = 40; dyn + 2;"); // expect: 42
+print dyn; // expect: 40
+print eval("if (dyn == 40) return :early.toString() + :_ok.toString(); 0"); // expect: early_ok
+var inc = eval("fun inc(x) { return x + dyn; } inc");
+print inc(5); // expect: 45
+
+class Sandbox {}
+var sb = Sandbox();
+print eval("var secret = 77; secret + 3", sb); // expect: 80
+print sb.secret; // expect: 77
 
 class Point {
   init(x, y) {
@@ -11,8 +20,11 @@ class Point {
 }
 
 var p = Point(3, 4);
-print p.instance_eval("this.x * this.x + this.y * this.y"); // expect: 25
+print p.instance_eval("var k = 1; this.x * this.x + this.y * this.y * k"); // expect: 25
+var getter = p.instance_eval("var tag = :v.toString(); fun read() { return tag + :_ok.toString(); } read");
+print getter(); // expect: v_ok
 print (7).instance_eval("this * 6"); // expect: 42
+print "zig".instance_eval("this + :lox.toString()"); // expect: ziglox
 
 Point.class_eval("
   var label = :pt.toString();
@@ -22,5 +34,33 @@ Point.class_eval("
 print p.describe(); // expect: pt
 print p.sum(); // expect: 7
 
+var bang = "!";
+String.class_eval("shout() { return this + bang; }");
+print "hi".shout(); // expect: hi!
+
 Number.class_eval("cube() { return this * this * this; }");
 print (3).cube(); // expect: 27
+
+// class_eval with super and PIC invalidation after monkey-patching.
+class Base {
+  greet() { return "base"; }
+}
+class Sub < Base {
+  val() { return 1; }
+}
+var s = Sub();
+var acc = 0;
+var i = 0;
+while (i < 5) {
+  acc = acc + s.val();
+  i = i + 1;
+}
+print acc; // expect: 5
+
+Sub.class_eval("
+  var bonus = 10;
+  val() { return 2 + bonus; }
+  greet() { return super.greet() + :_sub.toString(); }
+");
+print s.val(); // expect: 12
+print s.greet(); // expect: base_sub

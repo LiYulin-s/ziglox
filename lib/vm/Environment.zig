@@ -175,32 +175,33 @@ modules: std.StringHashMapUnmanaged(ModuleState) = .empty,
 owned_module_keys: std.ArrayList([]u8) = .empty,
 /// Formatted human-readable diagnostic from the most recent failed `import` / `eval`.
 last_diagnostic: ?[]u8 = null,
+/// Set if an error unwind failed with OOM while closing a heap upvalue; subsequent
+/// executions refuse to run rather than exposing silently nil-corrupted closures.
+poisoned: bool = false,
 
 /// Initializes a minimal core `Environment` with core value classes (`Object`, `Number`,
 /// `String`, ...) bound in `global_object` and core language operators installed,
 /// without `print`, `clock`, `System`, or `import`.
 pub fn initBare(gpa: std.mem.Allocator, gc: Gc, options: Options) Gc.Error!Environment {
-    var symbols = try Symbols.init(gpa);
-    var classes_opt = initCoreClasses(gc) catch |err| {
-        symbols.deinit(gpa);
-        return err;
-    };
-    errdefer {
-        symbols.deinit(gpa);
-        deinitCoreClasses(gc, &classes_opt);
-    }
+    var self: Environment = blk: {
+        var symbols = try Symbols.init(gpa);
+        errdefer symbols.deinit(gpa);
 
-    const global_object = try allocRootedInstance(gc, classes_opt.get(.object));
+        var classes = try initCoreClasses(gc);
+        errdefer deinitCoreClasses(gc, &classes);
 
-    var self: Environment = .{
-        .gpa = gpa,
-        .gc = gc,
-        .output = options.output,
-        .clock = options.clock,
-        .loader = options.loader,
-        .symbols = symbols,
-        .classes = classes_opt,
-        .global_object = global_object,
+        const global_object = try allocRootedInstance(gc, classes.get(.object));
+
+        break :blk .{
+            .gpa = gpa,
+            .gc = gc,
+            .output = options.output,
+            .clock = options.clock,
+            .loader = options.loader,
+            .symbols = symbols,
+            .classes = classes,
+            .global_object = global_object,
+        };
     };
     errdefer self.deinit();
 

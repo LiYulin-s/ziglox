@@ -1,0 +1,8 @@
+// nontest
+System.show("init alt");
+
+var BIAS = 100;
+
+fun addOffset(x, y) {
+  return x + y + BIAS;
+}

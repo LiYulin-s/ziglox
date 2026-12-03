@@ -7,3 +7,16 @@ print m1.addOffset(10); // expect: 15
 
 var h = import("modules/sub/helper");
 print h.compute(20); // expect: 26
+print h.evalRelative(); // expect: 22
+
+// Exercise cross-unit closure dispatch at the same call site (same func_index, different unit/arity).
+var alt = import("modules/alt"); // expect: init alt
+fun apply1(f, x) { return f(x); }
+fun apply2(f, x, y) { return f(x, y); }
+var total = 0;
+var i = 0;
+while (i < 6) {
+  total = total + apply1(m1.addOffset, i) + apply2(alt.addOffset, i, 1);
+  i = i + 1;
+}
+print total; // expect: 666

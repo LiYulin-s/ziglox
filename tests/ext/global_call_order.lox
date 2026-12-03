@@ -1,0 +1,14 @@
+// ZigLox extension: direct unqualified global calls lower to message sends on
+// the global object (evaluated after arguments), whereas grouped `(f)(args)`
+// evaluates `f` first.
+fun old(x) { print "old"; }
+fun fresh(x) { print "new"; }
+var f = old;
+fun change() {
+  f = fresh;
+  return 0;
+}
+
+f(change()); // expect: new
+f = old;
+(f)(change()); // expect: old

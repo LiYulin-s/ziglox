@@ -1,0 +1,35 @@
+// ZigLox extension: re-entrant class_eval / super.instance_eval self-replacement
+// must keep active closures alive and never cache stale targets under a new class_epoch.
+
+// 1. Active Lox method replacing itself via class_eval under GC allocation pressure.
+class SelfReplace {}
+var method_replacement = "m() { return 0; }";
+SelfReplace.class_eval("
+  var held = 41;
+  m() {
+    SelfReplace.class_eval(method_replacement);
+    var i = 0;
+    var s = :a.toString();
+    while (i < 120) {
+      s = s + :x.toString();
+      i = i + 1;
+    }
+    return held;
+  }
+");
+print SelfReplace().m(); // expect: 41
+print SelfReplace().m(); // expect: 0
+
+// 2. Re-entrant super.instance_eval replacing Object.instance_eval at the same super-send site.
+var instance_eval_patch = "instance_eval(s) { return 88; }";
+class SubObj < Object {
+  run(s) { return super.instance_eval(s); }
+}
+var sub = SubObj();
+sub.run("Object.class_eval(instance_eval_patch);");
+print sub.run(""); // expect: 88
+
+// 3. Re-entrant Class.class_eval replacing itself at the same send site.
+fun patch(s) { return Class.class_eval(s); }
+patch("class_eval(s) { return 7; }");
+print patch(""); // expect: 7

@@ -47,6 +47,8 @@ pub const Error = error{
     ImportError,
     CircularImport,
     EvalError,
+    EnvironmentPoisoned,
+    JitRuntimeError,
 } || Gc.Error;
 
 pub const ExecSourceError = Error || Environment.SourceError;
@@ -74,7 +76,7 @@ pub fn init(gpa: std.mem.Allocator, env: *Environment, options: Options) Machine
 }
 
 pub fn deinit(self: *Machine) void {
-    self.unwindTo(0, 0);
+    self.unwindTo(0, 0) catch {};
     self.frames.deinit(self.gpa);
     self.regs.deinit(self.gpa);
 }
@@ -293,10 +295,25 @@ pub fn importModule(self: *Machine, specifier: []const u8) Error!Value {
 /// binding `R0 = receiver` (and `R1 = superclass` when non-null for `class_eval`).
 /// Returned `.heap` values transfer 1 caller-owned RC reference.
 pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?*GcObject) Error!Value {
+    if (self.env.poisoned) return error.EnvironmentPoisoned;
     const saved_frames = self.frames.items.len;
     const saved_regs = self.regs.items.len;
-    errdefer self.unwindTo(saved_frames, saved_regs);
+    return self.runUnitInner(unit, entry_receiver, superclass, saved_frames, saved_regs) catch |err| {
+        self.unwindTo(saved_frames, saved_regs) catch {
+            return error.OutOfMemory;
+        };
+        return err;
+    };
+}
 
+fn runUnitInner(
+    self: *Machine,
+    unit: *Unit,
+    entry_receiver: Value,
+    superclass: ?*GcObject,
+    saved_frames: usize,
+    saved_regs: usize,
+) Error!Value {
     try self.pushFrame(.{
         .code = unit.script_code,
         .unit_id = unit.id,
@@ -348,7 +365,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                 try self.writeReg(base + dst, .{ .heap = cur_unit.global_object });
             },
             .get_global => |g| {
-                const id = cur_unit.sym_map[g.name].id;
+                const id = cur_unit.resolveSymbol(&self.env.symbols, g.name).id;
                 const inst = cur_unit.global_object.as(Instance);
                 if (GcTable.get(inst.fields, id)) |val| {
                     try self.writeReg(base + g.dst, val);
@@ -368,12 +385,12 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                     self.env.gc,
                     cur_unit.global_object,
                     &inst.fields,
-                    cur_unit.sym_map[g.name].id,
+                    cur_unit.resolveSymbol(&self.env.symbols, g.name).id,
                     self.regs.items[base + g.src],
                 );
             },
             .set_global => |g| {
-                const id = cur_unit.sym_map[g.name].id;
+                const id = cur_unit.resolveSymbol(&self.env.symbols, g.name).id;
                 const val = self.regs.items[base + g.src];
                 const inst = cur_unit.global_object.as(Instance);
                 if (GcTable.get(inst.fields, id) != null) {
@@ -433,7 +450,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                     }
                     super_obj = sc_val.heap;
                 }
-                const cls_obj = try Class.alloc(self.env.gc, cur_unit.sym_map[mc.name].id, super_obj);
+                const cls_obj = try Class.alloc(self.env.gc, cur_unit.resolveSymbol(&self.env.symbols, mc.name).id, super_obj);
                 errdefer self.env.gc.deref(null, cls_obj);
                 try self.writeReg(base + mc.dst, .{ .heap = cls_obj });
                 self.env.gc.deref(null, cls_obj);
@@ -445,25 +462,26 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                     self.env.gc,
                     cls_obj,
                     &cls_obj.as(Class).methods,
-                    cur_unit.sym_map[dm.message].bare_id,
+                    cur_unit.resolveSymbol(&self.env.symbols, dm.message).bare_id,
                     closure_val,
                 );
                 self.env.class_epoch +%= 1;
             },
             .send => |s| {
                 try self.runSafepoint();
-                const receiver = self.regs.items[base + s.base];
-                const selector = cur_unit.sym_map[s.message];
+                const selector = cur_unit.resolveSymbol(&self.env.symbols, s.message);
                 const site = if (cur_trace) |t| t.siteAt(func_id, cur_ip) else null;
 
                 if (site) |st| {
                     if (st.jit_stub) |stub| {
-                        if (stub.meta.class_epoch == self.env.class_epoch and
-                            try self.tryInvokeJitBlock(stub, frame_idx, cur_unit.raw_consts))
-                        {
-                            continue;
+                        if (stub.meta.class_epoch == self.env.class_epoch) {
+                            switch (try self.tryInvokeJitBlock(stub, frame_idx, cur_unit.raw_consts, cur_ip)) {
+                                .resumed => continue,
+                                .fallback_current_op => {},
+                            }
                         }
                     }
+                    const receiver = self.regs.items[base + s.base];
                     if (try dispatch.tryFastSend(
                         self,
                         cur_unit,
@@ -477,6 +495,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                     )) continue;
                 }
 
+                const receiver = self.regs.items[base + s.base];
                 try dispatch.execSend(
                     self,
                     cur_unit,
@@ -500,7 +519,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                     self.regs.items[base + ss.start_class],
                     base + ss.send.base + 1,
                     ss.send.argc,
-                    cur_unit.sym_map[ss.send.message],
+                    cur_unit.resolveSymbol(&self.env.symbols, ss.send.message),
                 );
             },
             .ret => |r| {
@@ -508,6 +527,7 @@ pub fn runUnit(self: *Machine, unit: *Unit, entry_receiver: Value, superclass: ?
                 const return_dst = self.frames.items[frame_idx].return_dst;
 
                 if (return_dst) |dst_abs| {
+                    try self.closeUpvalues(base);
                     try self.writeReg(dst_abs, result);
                     self.popFrame();
                 } else {
@@ -544,23 +564,87 @@ pub fn pushFrame(self: *Machine, frame: Frame) Error!void {
     if (self.frames.items.len >= self.options.max_frames) return error.StackOverflow;
     const new_top = frame.base + frame.reg_count;
     try self.regs.ensureTotalCapacity(self.gpa, new_top);
+    try self.frames.ensureUnusedCapacity(self.gpa, 1);
+    if (frame.closure) |cl| {
+        try self.env.gc.ref(self.env.gc.root, cl);
+    }
     while (self.regs.items.len < new_top) {
         self.regs.appendAssumeCapacity(.nil);
     }
-    try self.frames.append(self.gpa, frame);
+    self.frames.appendAssumeCapacity(frame);
 }
 
-/// Executes an injected GC-free JIT block through the single C-ABI boundary.
-/// Returns `true` if the block completed cleanly and updated `frame.ip`;
-/// returns `false` on deopt/guard miss so the interpreter executes from `ctx.resume_pc`.
+pub const JitOutcome = enum {
+    /// Block updated `frame.ip` (or completed/yielded to a target PC); loop should fetch `frame.ip`.
+    resumed,
+    /// Send-site stub did not execute or bailed back to `current_op_pc`; caller executes the current send once.
+    fallback_current_op,
+};
+
+fn mapJitRuntimeError(code: Trace.RuntimeError) Error {
+    return switch (code) {
+        .invalid_operand => error.InvalidOperand,
+        .division_by_zero => error.DivisionByZero,
+        .not_callable => error.NotCallable,
+        .arity_mismatch => error.ArityMismatch,
+        .undefined_variable => error.UndefinedVariable,
+        .undefined_property => error.UndefinedProperty,
+        .superclass_must_be_class => error.SuperclassMustBeClass,
+        .stack_overflow => error.StackOverflow,
+        else => error.JitRuntimeError,
+    };
+}
+
+/// Atomically commits `live_out_mask` register updates from `raw_regs`:
+/// retains every new `.heap` value before releasing any old register slot so
+/// register swaps or aliasing stay safe under immediate-reclamation RC, and
+/// rolls back pre-retained references on OOM without mutating VM registers.
+fn commitLiveOuts(
+    self: *Machine,
+    base: usize,
+    reg_count: usize,
+    live_out_mask: u64,
+    raw_regs: *const [64]RawValue,
+) Gc.Error!void {
+    var retained: [64]*GcObject = undefined;
+    var retained_count: usize = 0;
+    errdefer {
+        for (retained[0..retained_count]) |o| {
+            self.env.gc.deref(self.env.gc.root, o);
+        }
+    }
+
+    for (0..reg_count) |i| {
+        if ((live_out_mask & (@as(u64, 1) << @intCast(i))) == 0) continue;
+        const val = raw_regs[i].toValue();
+        if (val == .heap) {
+            try self.env.gc.ref(self.env.gc.root, val.heap);
+            retained[retained_count] = val.heap;
+            retained_count += 1;
+        }
+    }
+
+    for (0..reg_count) |i| {
+        if ((live_out_mask & (@as(u64, 1) << @intCast(i))) == 0) continue;
+        const abs_idx = base + i;
+        const old = self.regs.items[abs_idx];
+        if (old == .heap) self.env.gc.deref(self.env.gc.root, old.heap);
+        self.regs.items[abs_idx] = raw_regs[i].toValue();
+    }
+}
+
+/// Executes an injected GC-free JIT block through the single C-ABI boundary,
+/// applying the unified 5-state `Trace.ExitReason` protocol shared by both
+/// send-site stubs (`current_op_pc != null`) and function entries (`current_op_pc == null`).
 pub fn tryInvokeJitBlock(
     self: *Machine,
     block: Trace.JitBlock,
     frame_idx: usize,
     raw_consts: []const RawValue,
-) Error!bool {
+    current_op_pc: ?usize,
+) Error!JitOutcome {
     const frame = &self.frames.items[frame_idx];
-    if (frame.reg_count > 64) return false;
+    if (frame.reg_count > 64) return .fallback_current_op;
 
     if (block.meta.approx_alloc_bytes > 0) {
         try self.runSafepoint();
@@ -569,6 +653,7 @@ pub fn tryInvokeJitBlock(
     var raw_regs: [64]RawValue = undefined;
     const base = frame.base;
     const reg_count = frame.reg_count;
+    const code_len = frame.code.len;
     for (0..reg_count) |i| {
         if ((block.meta.live_in_mask & (@as(u64, 1) << @intCast(i))) != 0) {
             raw_regs[i] = RawValue.fromValue(self.regs.items[base + i]);
@@ -582,19 +667,41 @@ pub fn tryInvokeJitBlock(
         .consts = raw_consts.ptr,
         .resume_pc = @intCast(frame.ip),
         .exit_reason = .ok,
+        .runtime_error = .none,
     };
 
     const code = block.entry(&ctx);
-    const reason: Trace.ExitReason = @fromBackingInt(@intCast(code));
+    const reason = Trace.ExitReason.fromCode(code) orelse return error.JitRuntimeError;
 
-    for (0..reg_count) |i| {
-        if ((block.meta.live_out_mask & (@as(u64, 1) << @intCast(i))) != 0) {
-            try self.writeReg(base + i, raw_regs[i].toValue());
-        }
+    switch (reason) {
+        .ok => {
+            if (ctx.resume_pc >= code_len) return error.JitRuntimeError;
+            try self.commitLiveOuts(base, reg_count, block.meta.live_out_mask, &raw_regs);
+            self.frames.items[frame_idx].ip = ctx.resume_pc;
+            return .resumed;
+        },
+        .deopt_guard => {
+            if (current_op_pc != null) {
+                return .fallback_current_op;
+            }
+            if (ctx.resume_pc >= code_len) return error.JitRuntimeError;
+            self.frames.items[frame_idx].ip = ctx.resume_pc;
+            return .resumed;
+        },
+        .need_alloc, .need_slowpath => {
+            if (ctx.resume_pc >= code_len) return error.JitRuntimeError;
+            try self.commitLiveOuts(base, reg_count, block.meta.live_out_mask, &raw_regs);
+            if (reason == .need_alloc) {
+                try self.runSafepoint();
+            }
+            if (current_op_pc) |op_pc| {
+                if (ctx.resume_pc == op_pc) return .fallback_current_op;
+            }
+            self.frames.items[frame_idx].ip = ctx.resume_pc;
+            return .resumed;
+        },
+        .runtime_error => return mapJitRuntimeError(ctx.runtime_error),
     }
-
-    self.frames.items[frame_idx].ip = ctx.resume_pc;
-    return reason == .ok;
 }
 
 fn popFrame(self: *Machine) void {
@@ -604,12 +711,30 @@ fn popFrame(self: *Machine) void {
         if (val == .heap) self.env.gc.deref(self.env.gc.root, val.heap);
     }
     self.regs.shrinkRetainingCapacity(popped.base);
+    if (popped.closure) |cl| {
+        self.env.gc.deref(self.env.gc.root, cl);
+    }
 }
 
-fn unwindTo(self: *Machine, min_frames: usize, min_regs: usize) void {
+fn unwindTo(self: *Machine, min_frames: usize, min_regs: usize) Gc.Error!void {
+    var had_oom = false;
     while (self.open_upvalues) |uv_obj| {
         const uv = uv_obj.as(Upvalue);
         if (uv.open_slot < min_regs) break;
+
+        const captured = self.regs.items[uv.open_slot];
+        if (captured == .heap) {
+            if (self.env.gc.ref(uv_obj, captured.heap)) |_| {
+                uv.closed = RawValue.fromValue(captured);
+            } else |_| {
+                uv.closed = .nil;
+                had_oom = true;
+                self.env.poisoned = true;
+            }
+        } else {
+            uv.closed = RawValue.fromValue(captured);
+        }
+
         const next = uv.next_open;
         uv.next_open = null;
         uv.is_open = false;
@@ -620,7 +745,13 @@ fn unwindTo(self: *Machine, min_frames: usize, min_regs: usize) void {
         if (val == .heap) self.env.gc.deref(self.env.gc.root, val.heap);
     }
     self.regs.shrinkRetainingCapacity(min_regs);
+    for (self.frames.items[min_frames..]) |frame| {
+        if (frame.closure) |cl| {
+            self.env.gc.deref(self.env.gc.root, cl);
+        }
+    }
     self.frames.shrinkRetainingCapacity(min_frames);
+    if (had_oom) return error.OutOfMemory;
 }
 
 fn captureUpvalue(self: *Machine, stack_slot: usize) Gc.Error!*GcObject {

@@ -20,6 +20,7 @@ base: usize,
 /// Number of register slots reserved for this frame.
 reg_count: usize,
 /// Executing closure (`null` for the top-level script frame).
+/// Retained as a GC root by `Machine.pushFrame` and released on `popFrame` / `unwindTo`.
 closure: ?*GcObject = null,
 /// Absolute register index in the caller where `ret` stores its result (`null` for script frame).
 return_dst: ?usize = null,
